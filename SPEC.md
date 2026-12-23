@@ -302,6 +302,8 @@ Nearly all of it is kernel time. When free memory runs short, the kernel takes b
 
 At milestone 3, on about 270 processes and with little reclaim, over 2 minutes each: 0.86% with the pane open, 1.07% with it closed, 0.33% hidden. The pane costs less than the variation between runs. PSS was 43 MB.
 
+At milestone 4, with everything combined and on about 265 processes, over 2 minutes each: 1.00% with the pane open, 1.56% with it closed while the kernel was reclaiming 12,700 pages/s, 0.33% hidden. PSS was 54 MB after 7 minutes, and GPU 94 MiB.
+
 At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s. The one-hour run has not been done.
 
 ## Milestones
