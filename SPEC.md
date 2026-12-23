@@ -13,13 +13,15 @@ The monitors are expensive too. GNOME Resources, measured on 2026-12-22, used 24
 1. Show each process's RAM, GPU memory and swap, scaled against total system RAM.
 2. Group processes by the app they belong to, with a setting to roll descendants up into the parent or not.
 3. Click a process to see its CPU, RAM, GPU and swap over time.
-4. Stay small enough that it never matters on its own list.
+4. Quit or kill it from there.
+5. Stay small enough that it never matters on its own list.
 
 ## Non-goals for v1
 
-- Killing or renicing processes
+- Renicing processes
 - Network and disk I/O
 - History that survives a restart, or background recording while the app is closed
+- Leak warnings. The history will hold the data if they are wanted later
 - Remote machines, containers as first-class objects, non-Linux systems
 
 ## Definitions
@@ -137,6 +139,16 @@ With rollup on, a parent and its children overlap by design. Any footer sum ther
 - Self/Total switch, independent of the table setting.
 - Facts: command line, PID, parent, what started it, unit, start time, thread count, GPU buffers marked purgeable. Also the unit's file cache (`file` in `memory.stat`), labelled reclaimable and never added to In RAM.
 - When a process exits, its graph stays open and is marked "exited".
+
+### Quit and kill
+
+Two buttons in the detail pane. The table has none, so a stray click can't end anything.
+
+- **Quit** sends `SIGTERM` to the selected process only, so an app can save and close its own helpers.
+- **Kill** sends `SIGKILL` to the process and everything in its row. It asks first, saying how many processes will end and that unsaved work is lost. Apps with their own row are not included, though closing a terminal can still end apps started from it.
+- Signals go through a pidfd, opened and then checked against the process's start time, so a reused PID is never hit.
+- Both are disabled, with the reason in the status line, for processes of other users. For the compositor and the session's other boundaries, Quit asks too, because it ends the session.
+- If a signal fails, the pane shows the kernel's reason.
 
 ### Settings
 
@@ -291,7 +303,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 1. **Collector.** All sources, tiers and GPU attribution, with a `--dump` command that prints one snapshot as JSON. Done, except a unit's `memory.stat`, which moves to milestone 3 with the pane that shows it.
 2. **Table.** System bar, columns, sorting, filter, Parent grouping and rollup. Done, dark theme only.
 2a. **App grouping.** App detection, and App mode as the table's grouping. Done.
-3. **Detail pane.** History, graphs, Self/Total.
+3. **Detail pane.** History, graphs, Self/Total, Quit and Kill.
 4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake.
 
 ## Acceptance checks
@@ -306,10 +318,5 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 - An app started from a terminal has its own row, and a build started from the same terminal does not.
 - A browser's helper processes stay in the browser's row.
 - A daemonized child becomes a top-level row, and its unit is still shown.
+- Quit ends one process, Kill ends its whole row, and neither touches an app with its own row.
 - A one-hour run stays inside the resource budget.
-
-## Open questions
-
-1. Is a Kill action wanted in v1? It is the most likely thing to be missed, and is excluded only because it was not requested.
-2. Is history needed while the window is closed? That means a background service and a different budget.
-3. Should it warn when GPU memory keeps growing, as a leak detector? The history already holds the data.
