@@ -37,7 +37,7 @@ pub struct State {
 }
 
 /// Everything here is shown by the settings panel or the toolbar, and kept for the next run.
-priv fn State.settings(s: State) -> memscope.settings.Settings {
+pub fn State.settings(s: State) -> memscope.settings.Settings {
     let c = s.choice
     memscope.settings.Settings {
         group: c.group, rollup: c.rollup, sort: c.sort, descending: c.descending
@@ -45,7 +45,7 @@ priv fn State.settings(s: State) -> memscope.settings.Settings {
     }
 }
 
-priv fn State.restore(set: memscope.settings.Settings, desktop_dark: bool) -> State {
+pub fn State.restore(set: memscope.settings.Settings, desktop_dark: bool) -> State {
     State {
         choice: memscope.tree.Choice { group: set.group, rollup: set.rollup, sort: set.sort, descending: set.descending }
         hidden: set.hidden.clone(), refresh: std.num.max(set.refresh, 1), theme: set.theme, compositor: set.compositor.clone()
@@ -53,7 +53,7 @@ priv fn State.restore(set: memscope.settings.Settings, desktop_dark: bool) -> St
     }
 }
 
-priv fn State.dark(s: State) -> bool { match s.theme { .System => s.desktop_dark, .Light => false, .Dark => true } }
+pub fn State.dark(s: State) -> bool { match s.theme { .System => s.desktop_dark, .Light => false, .Dark => true } }
 
 const UNFOCUSED: std.time.Duration = std.time.millis(5000)
 const HIDDEN: std.time.Duration = std.time.millis(10_000)
