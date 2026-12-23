@@ -81,3 +81,11 @@ test "six hours are minutes, averaged by time, with the peak kept" {
     for n in 0..500 { h.see(snap(150 + n * 60, 1, false), .None) }
     assert h.steps(PARENT, false, .SixHours).len() == 360
 }
+
+test "stored CPU rounds to the same percentage as the live figure" {
+    let s = snap(100, 0, false)
+    s.processes[0].cpu = .Some(6.46)
+    let h = History.new()
+    h.see(s, .None)
+    assert memscope.format.percent(h.steps(PARENT, false, .Minute)[0].usage.cpu ?? 0.0) == memscope.format.percent(6.46)
+}

@@ -42,19 +42,19 @@ priv fn Ring.at<T: std.Copy>(r: Ring<T>, n: u64) -> Option<T> {
     if n < r.oldest() || n >= r.next { .None } else { .Some(r.items[(n - r.first) % r.cap]) }
 }
 
-/// About a hundred thousand of these are kept, so they are packed: CPU in tenths of a percent, sizes
-/// in KiB, and the largest value standing for unknown.
+/// About a hundred thousand of these are kept, so they are packed: CPU in thousandths of a percent,
+/// sizes in KiB, and the largest value standing for unknown.
 @derive(Copy)
-priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u16 }
+priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32 }
 
 const NO_GPU: u32 = std.u32.MAX
-const NO_CPU: u16 = std.u16.MAX
+const NO_CPU: u32 = std.u32.MAX
 
 priv fn pack(u: memscope.tree.Usage) -> Sample {
     Sample {
         ram: narrow(u.ram), zswap: narrow(u.zswap), swap: narrow(u.swap)
         gpu: if u.gpu is .Some(x) { narrow(x) } else { NO_GPU }
-        cpu: if u.cpu is .Some(x) { std.num.min((x * 10.0 + 0.5).to_u64(), 65_534).to_u16() } else { NO_CPU }
+        cpu: if u.cpu is .Some(x) { narrow((x * 1000.0 + 0.5).to_u64()) } else { NO_CPU }
     }
 }
 
@@ -64,13 +64,13 @@ priv fn unpack(s: Sample) -> memscope.tree.Usage {
     memscope.tree.Usage {
         ram: s.ram.to_u64(), zswap: s.zswap.to_u64(), swap: s.swap.to_u64()
         gpu: if s.gpu == NO_GPU { .None } else { .Some(s.gpu.to_u64()) }
-        cpu: if s.cpu == NO_CPU { .None } else { .Some(s.cpu.to_f64() / 10.0) }
+        cpu: if s.cpu == NO_CPU { .None } else { .Some(s.cpu.to_f64() / 1000.0) }
     }
 }
 
 /// `usage` is the average.
 @derive(Copy)
-priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u16 }
+priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u32 }
 
 priv struct Series { ticks: Ring<Sample>, minutes: Ring<Minute> }
 
@@ -152,7 +152,7 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
     let cpu: u64 = 0
     let cpu_for: u64 = 0
     let peak_in_ram: u64 = 0
-    let peak_cpu: u16 = 0
+    let peak_cpu: u32 = 0
     for n in h.minute_from..h.ticks.next {
         let x = s.ticks.at(n) ?? continue
         let ms = std.num.max(h.lasted(n) / MILLISECOND, 1)
@@ -168,7 +168,7 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
     let usage = Sample {
         ram: (ram / all).to_u32(), zswap: (zswap / all).to_u32(), swap: (swap / all).to_u32()
         gpu: if gpu_for == 0 { NO_GPU } else { (gpu / gpu_for).to_u32() }
-        cpu: if cpu_for == 0 { NO_CPU } else { ((cpu + cpu_for / 2) / cpu_for).to_u16() }
+        cpu: if cpu_for == 0 { NO_CPU } else { ((cpu + cpu_for / 2) / cpu_for).to_u32() }
     }
     .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu })
 }
@@ -213,5 +213,5 @@ pub fn History.steps(h: History, key: memscope.collector.Key, total: bool, range
 }
 
 priv fn step(m: Minute, from: u64, to: u64) -> Step {
-    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 10.0, peak_in_ram: m.peak_in_ram.to_u64() }
+    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 1000.0, peak_in_ram: m.peak_in_ram.to_u64() }
 }

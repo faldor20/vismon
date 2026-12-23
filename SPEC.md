@@ -44,7 +44,7 @@ Swap itself is never added to In RAM, only the RAM its compressed copy takes. Se
 
 ## Interface
 
-One window: system bar on top, process table below, detail pane under it when a row is selected. A status line at the bottom describes whatever the pointer is over, in place of tooltips.
+One window: system bar on top, process table below, detail pane under it when a row is selected. Clicking a row selects it, and clicking its triangle expands it. A status line at the bottom describes whatever the pointer is over, in place of tooltips.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -133,11 +133,13 @@ With rollup on, a parent and its children overlap by design. Any footer sum ther
 
 ### Detail pane
 
-- Memory graph: RAM, GPU and Zswap stacked, swap as a separate line, y-axis in GB. A toggle rescales the axis to total system RAM.
-- CPU graph on the same time axis. One crosshair reads both.
-- Ranges: 1 minute, 10 minutes, 6 hours.
+- Memory graph: RAM, GPU and Zswap stacked, swap as a separate line. The axis fits the data, or a toggle makes it total system RAM.
+- CPU graph on the same time axis. One crosshair reads both; without it the readings are the latest.
+- Ranges: 1 minute, 10 minutes, 6 hours. The 6-hour graphs show averages, with peaks behind them.
+- Values are drawn as steps, each as wide as the time it covers, so slower sampling is visible.
+- A process that has never had children has no Self/Total switch.
 - Self/Total switch, independent of the table setting.
-- Facts: command line, PID, parent, what started it, unit, start time, thread count, GPU buffers marked purgeable. Also the unit's file cache (`file` in `memory.stat`), labelled reclaimable and never added to In RAM.
+- Facts: command line, PID, parent, what started it, unit, time since it started, thread count, GPU buffers marked purgeable. Also the unit's file cache (`active_file + inactive_file` in `memory.stat`; its `file` includes tmpfs, which can't be given up), labelled reclaimable and never added to In RAM.
 - When a process exits, its graph stays open and is marked "exited".
 
 ### Quit and kill
@@ -211,7 +213,7 @@ Cost of one sweep over 649 processes, using an unoptimized Python probe that pre
 - Between reads, estimate RAM as last PSS plus the RSS change since. The next read replaces the estimate.
 - Refresh the selected process every 10 s, a process whose RSS has moved every 45 s, and one whose RSS is identical every 5 minutes. The queue can add to that.
 
-Sample every 2 s while the window is focused, 5 s while it is visible but unfocused, and 10 s while it is hidden. Returning to a shorter interval samples at once if one is overdue. Graphs mark the lower resolution rather than interpolating.
+Sample every 2 s while the window is focused, 5 s while it is visible but unfocused, and 10 s while it is hidden. Returning to a shorter interval samples at once if one is overdue. Graphs show the lower resolution rather than interpolating.
 
 Wayland does not report that a window is hidden. The compositor stops taking its frames, so a frame `ui` could not hand over means hidden. A hidden window therefore samples at the unfocused rate once or twice before slowing down.
 
@@ -229,12 +231,12 @@ Being started inside a user namespace, such as an AppImage sandbox, also blocks 
 
 ### History
 
-In-memory ring buffers of 18-byte samples (CPU `u16`; RAM, GPU, zswap and swap `u32` in KiB):
+In-memory ring buffers of 20-byte samples (CPU, RAM, GPU, zswap and swap, `u32` each):
 
 - 10 minutes at the tick rate: 300 samples at 2 s
-- 6 hours of 1-minute averages and peaks
+- 6 hours of 1-minute averages, weighted by time, with the peaks of CPU and In RAM
 
-That is about 18 KB per series, or 6 MB for 300 series. Processes with children also record a Total series as it happens. Reconstructing it later would lose children that have exited. Exited processes are dropped after 10 minutes.
+That is about 16 KB per series, or 5 MB for 300 series. A process also records a Total series from when it first has a child. Reconstructing it later would lose children that have exited. A process's history goes when it exits, unless the detail pane is open on it, since nothing else can show it.
 
 ## Technology
 
@@ -250,9 +252,10 @@ The main namespaces:
 
 - **`collector`**: no UI dependency. Reads through Blood's `std.sys.Fs` service, so tests run on an in-memory `/proc`. `procfs` holds the pure parsers. Public surface: `Collector.tick(focus, budget) -> Snapshot`, where `Focus` names the selected and visible processes.
 - **`display`**: asks the kernel which sockets belong to the display server's clients. A service, so tests supply their own list.
-- **`tree`**: grouping, rollup, filter and sort, as a pure function from a `Snapshot` to rows.
+- **`tree`**: groups a `Snapshot` into a `Forest` with totals, and turns that into rows by rollup, filter and sort. Pure.
+- **`history`**: records each snapshot's forest, and returns the steps of a graph. Pure.
 - **`sampler`**: runs the collector on one background thread. It takes a `Plan` (interval, visible rows) and returns finished snapshots.
-- **`window`**: the `ui` views, and the choice of interval.
+- **`window`**: the `ui` views, and the choice of interval. The detail pane is in `pane.blood`.
 
 Package with a Nix flake: dev shell, build and desktop entry.
 
@@ -295,15 +298,17 @@ The app at milestone 2, on about 250 real user processes in the same headless se
 
 Nearly all of it is kernel time. When free memory runs short, the kernel takes back 20 MB of the window's GPU buffers between frames, and restoring them makes a 2 ms refresh cost 10–75 ms. The app cannot prevent the reclaim, only draw less often or hold fewer buffers.
 
+At milestone 3, on about 270 processes and with little reclaim, over 2 minutes each: 0.86% with the pane open, 1.07% with it closed, 0.33% hidden. The pane costs less than the variation between runs. PSS was 43 MB.
+
 At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s. The one-hour run has not been done.
 
 ## Milestones
 
 0. **Renderer spike.** A 300-row `ui` table with bars and one live graph on fake data. Done, inside the budget.
-1. **Collector.** All sources, tiers and GPU attribution, with a `--dump` command that prints one snapshot as JSON. Done, except a unit's `memory.stat`, which moves to milestone 3 with the pane that shows it.
+1. **Collector.** All sources, tiers and GPU attribution, with a `--dump` command that prints one snapshot as JSON. Done.
 2. **Table.** System bar, columns, sorting, filter, Parent grouping and rollup. Done, dark theme only.
 2a. **App grouping.** App detection, and App mode as the table's grouping. Done.
-3. **Detail pane.** History, graphs, Self/Total, Quit and Kill.
+3. **Detail pane.** History, graphs and Self/Total are done. Quit and Kill are to come.
 4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake.
 
 ## Acceptance checks
