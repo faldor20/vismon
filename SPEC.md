@@ -113,8 +113,6 @@ Known limits: clipboard tools such as `wl-copy` get a row while they run, and so
 
 cgroups are not used for grouping. T3 Code moves only some of its processes to its own scope, so half of its memory stayed in ghostty's, and it gives each agent another scope. The unit is shown as a fact instead, which still identifies a process whose parent has exited: an `opencode serve` left behind by a finished agent had PPID 1, and only its cgroup tied it to that agent.
 
-The Group control arrives in milestone 4. Until then the table is always in App mode.
-
 Kernel threads are hidden. They were 413 of 686 processes on the reference machine and own no user memory.
 
 ### Roll up children
@@ -152,7 +150,9 @@ Two buttons in the detail pane. The table has none, so a stray click can't end a
 
 ### Settings
 
-Stored in `$XDG_CONFIG_HOME/memscope/config.toml`: grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), sort column, visible columns, theme (system, light, dark), compositor override.
+Stored in `$XDG_CONFIG_HOME/memscope/config.json`, since Blood's standard library reads JSON and not TOML: grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), sort column, visible columns, theme (system, light, dark), compositor override. The settings panel holds the interval, columns and theme. The compositor override, a process name for sessions where none is found, is only in the file.
+
+The system theme comes from the desktop portal, once at startup. `ui` reports no changes to it.
 
 ## Data collection
 

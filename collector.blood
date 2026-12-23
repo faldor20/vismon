@@ -165,8 +165,15 @@ pub fn Collector.open(compositor: Option<u32>) -> Collector needs { std.sys.Fs }
     move c
 }
 
-/// The process serving the Wayland socket this session uses.
-pub fn find_compositor() -> Option<u32> needs { std.sys.Env, std.sys.Unix, std.sys.Fs } {
+/// The process called `name`, or without one the process serving the Wayland socket this session uses.
+pub fn find_compositor(name: str) -> Option<u32> needs { std.sys.Env, std.sys.Unix, std.sys.Fs } {
+    if !name.is_empty() {
+        for e in std.sys.Fs.list("/proc") ?? [] {
+            let pid = std.num.parse_u64(e.name) ?? continue
+            if (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim() == name { return .Some(pid.to_u32()) }
+        }
+        return .None
+    }
     let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? return .None
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     try {

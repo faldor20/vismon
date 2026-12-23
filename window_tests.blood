@@ -1,0 +1,12 @@
+namespace memscope.window
+
+test "every setting reaches the window and comes back" {
+    let set = memscope.settings.Settings { group: .Parent, rollup: false, sort: .Gpu, descending: false, hidden: [.Swap], refresh: 10, theme: .Dark, compositor: "Xorg" }
+    assert State.restore(set, false).settings() == set
+}
+
+test "the theme follows the desktop only when asked to" {
+    assert !State.restore(memscope.settings.Settings { theme: .System }, false).dark()
+    assert State.restore(memscope.settings.Settings { theme: .Dark }, false).dark()
+    assert !State.restore(memscope.settings.Settings { theme: .Light }, true).dark()
+}
