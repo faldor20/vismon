@@ -14,6 +14,8 @@ We aim to provide a much clearer view of the memory your applications are using,
 
 *Shown with example data.*
 
+A lot of care has been taken to ensure that the ram and cpu usage of the application is extremely low, having the system monitor use a lot of system resources is both extremely stupid, and somehow also the norm.
+
 It needs x86-64, a Wayland or X11 session, and a Vulkan driver.
 
 ## Install
