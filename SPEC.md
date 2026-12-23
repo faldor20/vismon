@@ -267,6 +267,8 @@ That is about 16 KB per series, or 5 MB for 300 series. A process also records a
 
 ### Structure
 
+The sources are in `src/`: `collect/` measures, `model/` shapes the results, and `ui/` shows them. Settings and signals sit beside `main.blood`. Tests are next to what they test. The Nix code is in `nix/`.
+
 The main namespaces:
 
 - **`collector`**: no UI dependency. Reads through Blood's `std.sys.Fs` service, so tests run on an in-memory `/proc`. `procfs` holds the pure parsers. Public surface: `Collector.tick(focus, budget) -> Snapshot`, where `Focus` names the selected and visible processes.

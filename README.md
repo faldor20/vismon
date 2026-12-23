@@ -41,4 +41,11 @@ nix build          # needs only Nix
 nix build .#portable
 ```
 
+| Folder | Holds |
+|---|---|
+| `src/collect` | Reading `/proc`, the display's clients, and the background sampler |
+| `src/model` | Grouping, history and number formats, with no I/O |
+| `src/ui` | The window, detail pane and icons |
+| `nix` | The Blood toolchain, system libraries and package |
+
 To release, set the version in `package.blood`, commit, and push a tag such as `v0.1.0`. CI builds it, fills the cache and publishes the binary.
