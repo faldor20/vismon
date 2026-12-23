@@ -8,6 +8,8 @@ Vismon accounts for all memory: RAM, GPU buffers and swap, and compressed zswap,
 
 We aim to provide a much clearer view of the memory your applications are using, including: Normal ram, Disk swap, compressed ram swap from zswap and unified memory that has been taken by the gpu (Modern integrated graphics share system memory with the gpu memory and most system monitors don't make this usage clear at all)
 
+Separate pages show what each app reads and writes on your drives, and what it downloads and uploads, down to its single connections.
+
 [SPEC.md](SPEC.md) explains what is measured and how.
 
 ![The vismon window: a bar of what fills RAM, a table of apps, and graphs for the selected one](docs/screenshot.png)
@@ -23,7 +25,7 @@ It needs x86-64, a Wayland or X11 session, and a Vulkan driver.
 **With Nix**, at a release:
 
 ```sh
-nix run github:faldor20/vismon/v0.1.1
+nix run github:faldor20/vismon/v0.2.0
 ```
 
 Nix asks whether to trust the binary cache. Accept to download the build instead of compiling it. Only users in `trusted-users` can accept; others can add the cache to their system's settings:
@@ -38,7 +40,7 @@ nix.settings = {
 As a flake input:
 
 ```nix
-inputs.vismon.url = "github:faldor20/vismon/v0.1.1";
+inputs.vismon.url = "github:faldor20/vismon/v0.2.0";
 # then use inputs.vismon.packages.x86_64-linux.default
 ```
 

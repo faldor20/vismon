@@ -1,6 +1,6 @@
 Package {
     name: "vismon"
-    version: "0.1.1"
+    version: "0.2.0"
     entry: "vismon.main"
     ffi: Ffi { symbols: ["blood_ui_post_event", "socket", "bind", "send", "recv", "close", "pidfd_open", "pidfd_send_signal"] }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "svg", source: .Blood }, Dep { name: "image", source: .Blood }]
