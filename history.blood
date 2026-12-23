@@ -54,9 +54,12 @@ priv fn pack(u: memscope.tree.Usage) -> Sample {
     Sample {
         ram: narrow(u.ram), zswap: narrow(u.zswap), swap: narrow(u.swap)
         gpu: if u.gpu is .Some(x) { narrow(x) } else { NO_GPU }
-        cpu: if u.cpu is .Some(x) { narrow((x * 1000.0 + 0.5).to_u64()) } else { NO_CPU }
+        cpu: pack_cpu(u.cpu)
     }
 }
+
+priv fn pack_cpu(percent: Option<f64>) -> u32 { if percent is .Some(x) { narrow((x * 1000.0 + 0.5).to_u64()) } else { NO_CPU } }
+priv fn unpack_cpu(packed: u32) -> Option<f64> { if packed == NO_CPU { .None } else { .Some(packed.to_f64() / 1000.0) } }
 
 priv fn narrow(kib: u64) -> u32 { std.num.min(kib, 4_294_967_294).to_u32() }
 
@@ -64,7 +67,7 @@ priv fn unpack(s: Sample) -> memscope.tree.Usage {
     memscope.tree.Usage {
         ram: s.ram.to_u64(), zswap: s.zswap.to_u64(), swap: s.swap.to_u64()
         gpu: if s.gpu == NO_GPU { .None } else { .Some(s.gpu.to_u64()) }
-        cpu: if s.cpu == NO_CPU { .None } else { .Some(s.cpu.to_f64() / 1000.0) }
+        cpu: unpack_cpu(s.cpu)
     }
 }
 
@@ -95,6 +98,8 @@ pub struct History {
     /// When each tick and each minute ended.
     priv ticks: Ring<u64> = ring(0, TICKS)
     priv minutes: Ring<u64> = ring(0, MINUTES)
+    /// How busy the machine's cores were in each tick, packed like a sample's CPU.
+    priv load: Ring<u32> = ring(0, TICKS)
     /// The end of the first tick.
     priv began: u64 = 0
     /// The first tick of the minute that hasn't ended.
@@ -108,6 +113,7 @@ pub fn History.record(mut h: History, snap: memscope.collector.Snapshot, forest:
     let tick = h.ticks.next
     if tick == 0 { h.began = snap.at }
     h.ticks.push(snap.at)
+    h.load.push(pack_cpu(snap.system.cpu))
     let before = std.mem.take(mut h.tracks)
     for i in 0..snap.processes.len() {
         let key = snap.processes[i].key
@@ -208,6 +214,21 @@ pub fn History.steps(h: History, key: memscope.collector.Key, total: bool, range
         let to = h.ticks.at(n) ?? continue
         let usage = unpack(t.tick(n, total) ?? continue)
         if to > since { out.push(Step { from: to - h.lasted(n), to, usage, peak_cpu: usage.cpu ?? 0.0, peak_in_ram: usage.in_ram() }) }
+    }
+    move out
+}
+
+/// The span of `History.load`. Even at one sample a second, every tick of it is still kept.
+pub const LOAD_SPAN: u64 = 300 * SECOND
+
+/// How busy the machine was over the last 5 minutes, oldest first, as percent of all cores together.
+pub fn History.load(h: History) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let since = h.now().saturating_sub(LOAD_SPAN)
+    for n in h.load.oldest()..h.load.next {
+        let to = h.ticks.at(n) ?? continue
+        let cpu = unpack_cpu(h.load.at(n) ?? continue) ?? continue
+        if to > since { out.push(Step { from: to - h.lasted(n), to, usage: memscope.tree.Usage { cpu: .Some(cpu) }, peak_cpu: cpu, peak_in_ram: 0 }) }
     }
     move out
 }

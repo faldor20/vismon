@@ -61,6 +61,8 @@ pub struct State {
     /// Why the last change to the settings wasn't saved.
     unsaved: str = ""
     history: memscope.history.History = memscope.history.History.new()
+    /// Uploaded icons, by the program file they are for.
+    icons: Map<str, ui.ImageId> = Map.new()
     selected: Option<Selected> = .None
     range: memscope.history.Range = .TenMinutes
     /// Whether the memory graph's full height is all the machine's RAM.
@@ -109,25 +111,34 @@ const HIDDEN: std.time.Duration = std.time.millis(10_000)
 pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, memscope.sampler.Wake, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, memscope.display.Display } {
     let plans: std.sync.Channel<memscope.sampler.Plan> = std.sync.Channel.unbounded()
     let snapshots: std.sync.Channel<memscope.collector.Snapshot> = std.sync.Channel.unbounded()
+    let requests: std.sync.Channel<memscope.icons.Request> = std.sync.Channel.unbounded()
+    let icons: std.sync.Channel<memscope.icons.Icon> = std.sync.Channel.unbounded()
     scope {
         let sampler = fork { memscope.sampler.run(compositor, plans, snapshots) }
+        let desktop = memscope.icons.desktop()
+        let artist = fork { memscope.icons.run(desktop, requests, icons) }
         // A thread that forks counts as busy until it next joins, and while any does, the task pool
         // rereads the cgroup limits four times a second. Joining here stops that.
         std.tasks.Task.join_ok(fork { () })
-        interact(set, plans, snapshots)
+        interact(set, plans, snapshots, requests, icons)
         plans.close()
+        requests.close()
         std.tasks.Task.join_ok(move sampler)
+        std.tasks.Task.join_ok(move artist)
     }
     std.sync.Channel.release(move plans)
     std.sync.Channel.release(move snapshots)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move icons)
 }
 
-priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { ui.WindowHost, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>, requests: std.sync.Channel<memscope.icons.Request>, icons: std.sync.Channel<memscope.icons.Icon>) needs { ui.WindowHost, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     let s = State.restore(set, memscope.settings.prefers_dark())
     let saved = s.settings()
     let asked = memscope.sampler.Plan {}
+    let sought = Sought {}
     while r.next(mut s, shell, draw, on) {
         while move snapshots.try_recv() is .Ok(snap) {
             s.receive(move snap)
@@ -136,6 +147,23 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
         if s.sending is .Some(e) { s.sending = .None; s.refused = s.end(e) }
         if track(mut r, mut s) { r.invalidate(.Main) }
         let window = r.window_handle(.Main)
+        if r.window(.Main) is .Some(info) {
+            let side = (ICON * info.scale + 0.5).to_u32()
+            if side != sought.side {
+                for id in s.icons.values_view() { let _ = ui.WindowHost.release_image(window, id.raw.to_u64()) }
+                s.icons = Map.new()
+                sought = Sought { side }
+            }
+            let programs = s.unsought(mut sought)
+            if !programs.is_empty() { let _ = requests.try_send(memscope.icons.Request { window, side, programs: move programs }) }
+        }
+        while move icons.try_recv() is .Ok(icon) {
+            // One made before the window moved to a screen of another scale.
+            if icon.side != sought.side { continue }
+            let id = ui.WindowHost.image(window, 0, icon.pixels, icon.side.to_u64(), icon.side.to_u64()).to_u32()
+            if id != 0 { s.icons.insert(icon.exe.clone(), ui.ImageId { raw: id }) }
+            r.invalidate(.Main)
+        }
         if s.settings() != saved {
             saved = s.settings()
             s.unsaved = try { saved.save()?; "" } catch { std.sys.IoError { kind, .. } => "These can't be saved: $kind" }
@@ -148,6 +176,22 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
             let _ = plans.try_send(asked.clone())
         }
     }
+}
+
+/// The program files whose icons have been asked for, at `side` pixels.
+struct Sought { side: u32 = 0, exes: Set<str> = Set.new() }
+
+/// Programs in the table whose icons haven't been asked for yet, which from now on they have.
+fn State.unsought(s: State, mut sought: Sought) -> Vec<memscope.icons.Program> {
+    let out: Vec<memscope.icons.Program> = []
+    let snap = s.snap ?? return move out
+    for row in s.rows {
+        let p = snap.processes[row.process]
+        if p.exe.is_empty() || sought.exes.contains(p.exe) { continue }
+        sought.exes.insert(p.exe.clone())
+        out.push(memscope.icons.Program { exe: p.exe.clone() })
+    }
+    move out
 }
 
 priv fn filter_id() -> ui.Id { ui.key("window").child("root").child("tools").child("filter") }
@@ -201,10 +245,16 @@ pub fn State.receive(mut s: State, move snap: memscope.collector.Snapshot) {
     let keep: Option<memscope.collector.Key> = if s.selected is .Some(d) { .Some(d.key) } else { .None }
     // The pane has totals in the flat list too.
     if s.choice.group is .None { s.history.record(snap, memscope.tree.Forest.of(snap, .App), keep) } else { s.history.record(snap, s.forest, keep) }
+    if s.choice.sort is .Zswap && !snap.system.has_zswap { s.choice.sort = .InRam }
     if move s.selected.take() is .Some(d) { d.refresh(snap); s.selected = .Some(move d) }
     s.snap = .Some(move snap)
     s.arrange(s.over_rows.get())
 }
+
+fn State.has_zswap(s: State) -> bool { if s.snap is .Some(snap) { snap.system.has_zswap } else { false } }
+
+/// Whether the table has a column. Zswap's is only there on machines that use it.
+fn State.shows(s: State, by: memscope.tree.Column) -> bool { !s.hidden.contains(by) && (!(by is .Zswap) || s.has_zswap()) }
 
 priv fn State.arrange(mut s: State, hold: bool) {
     if s.snap is .Some(snap) { s.rows = s.forest.rows(snap.processes, s.choice, mut s.order, hold) }
@@ -357,6 +407,10 @@ const INDENT: f32 = 16.0
 const NUM_W: f32 = 72.0
 const BAR_W: f32 = 200.0
 const SMALL: f32 = 12.0
+const ICON: f32 = 16.0
+/// As wide as the table's last column, which is under it.
+const LOAD_W: f32 = BAR_W + 8.0
+const LOAD_H: f32 = 72.0
 
 priv struct Column { by: memscope.tree.Column, title: str }
 
@@ -433,7 +487,7 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, gap: GAP, style: root }) { mut v =>
         if s.snap is .Some(snap) {
             if snap.sandboxed { v.text("sandboxed", SANDBOXED, st.plain) }
-            let hint = machine(snap, st, mut v)
+            let hint = machine(snap, s.history.load(), s.history.now(), st, mut v)
             toolbar(s, st, mut v)
             header(s, st, mut v)
             let over = table(s, snap, st, mut v)
@@ -453,9 +507,36 @@ const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are
 
 priv struct Segment { name: str, about: str, size: u64, color: ui.Color }
 
-/// The machine's RAM and swap. Returns an explanation of whichever part is under the pointer.
-priv fn machine(snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> str {
+/// The machine's RAM, swap and CPU. Returns an explanation of whichever part is under the pointer.
+priv fn machine(snap: memscope.collector.Snapshot, load: Vec<memscope.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) -> str {
+    let hint = ""
+    v.row("machine", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        let width = v.width() - 2.0 * PAD - 2.0 * GAP - LOAD_W
+        v.col("memory", ui.Box { w: .Fixed(width), gap: GAP }) { mut v => hint = memory(snap, width, st, mut v) }
+        if v.hover_within(v.scope_id().child("cpu")) {
+            hint = "CPU use over the last 5 minutes, ${memscope.format.percent(largest([x.peak_cpu for x in load]))} at most. 100% is all ${snap.system.cores} cores, where the table's CPU column counts each core as 100%."
+        }
+        v.col("cpu", ui.Box { w: .Fixed(LOAD_W), gap: GAP }) { mut v => cores(snap.system.cpu, load, now, st, mut v) }
+    }
+    move hint
+}
+
+priv fn cores(cpu: Option<f64>, load: Vec<memscope.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) {
+    v.on_click(.Nothing)
+    v.text("now", "CPU  ${if cpu is .Some(x) { memscope.format.percent(x) } else { "" }}", st.strong)
+    let back = v.style(ui.Style { bg: .Some(st.ink.track), radius: 4.0, clip_children: true })
+    v.row("load", ui.Box { h: .Fixed(LOAD_H), style: back }) { mut v =>
+        let span = memscope.history.LOAD_SPAN
+        let axes = Axes { since: now.to_i64() - span.to_i64(), span, top: 100.0, width: LOAD_W, height: LOAD_H }
+        for r in runs(axes, load, [x.peak_cpu for x in load]) {
+            if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, LOAD_H - r.h, r.w + 0.7, r.h), fill: st.ink.cpu }) }
+        }
+    }
+}
+
+priv fn memory(snap: memscope.collector.Snapshot, width: f32, st: Styles, mut v: ui.View<Msg>) -> str {
     let m = snap.system
+    let used = m.swap_total - m.swap_free
     let i = st.ink
     let segments = [
         Segment { name: "Apps", about: "Memory programs allocated. The RAM column adds up to more, because it also counts the program files they have open.", size: m.apps, color: i.ram }
@@ -470,7 +551,6 @@ priv fn machine(snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Ms
         v.text_box("used", "RAM  ${memscope.format.gib(m.total - m.available)} / ${memscope.format.gib(m.total)} GB", .Fill, .Hug, st.strong)
         v.text("free", "${memscope.format.gib(m.available)} GB available", st.muted)
     }
-    let width = v.width() - 2.0 * PAD
     let clip = v.style(ui.Style { bg: .Some(i.track), radius: 4.0, clip_children: true })
     v.row("bar", ui.Box { h: .Fixed(16.0), style: clip }) { mut v =>
         let x: f32 = 0.0
@@ -485,6 +565,7 @@ priv fn machine(snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Ms
     v.row("legend", ui.Box { gap: 18.0, align: .Center }) { mut v =>
         for n in 0..segments.len() {
             let g = segments[n]
+            if n == 3 && !m.has_zswap { continue }
             if v.is_hovered(v.scope_id().index(n)) {
                 hint = g.about.clone()
                 if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${memscope.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }
@@ -496,15 +577,15 @@ priv fn machine(snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Ms
                 v.text("name", "${g.name}  ${memscope.format.size(g.size)}", st.muted)
             }
         }
-        v.spacer("gap", .Fill, .Hug)
-        let used = m.swap_total - m.swap_free
-        if v.is_hovered(v.scope_id().index(segments.len())) {
-            hint = "${memscope.format.size(used)} of ${memscope.format.size(m.swap_total)} swap space used. ${memscope.format.size(m.swap_compressed)} of it is compressed into ${memscope.format.size(m.zswap)} of RAM, shown as Zswap."
-        }
-        v.row_ix(segments.len(), ui.Box { w: .Hug, align: .Center }) { mut v =>
-            v.on_click(.Nothing)
-            v.text("swap", "Swap  ${memscope.format.size(used)}, ${memscope.format.size(m.swap_on_disk)} on disk", st.muted)
-        }
+    }
+    if v.hover_within(v.scope_id().child("swap")) {
+        hint = "${memscope.format.size(used)} of ${memscope.format.size(m.swap_total)} swap space used."
+        if m.has_zswap { hint.push(" ${memscope.format.size(m.swap_compressed)} of it is compressed into ${memscope.format.size(m.zswap)} of RAM, shown as Zswap.") }
+    }
+    v.row("swap", ui.Box { w: .Hug, gap: 18.0, align: .Center }) { mut v =>
+        v.on_click(.Nothing)
+        v.text("used", "Swap  ${memscope.format.size(used)}, ${memscope.format.size(m.swap_on_disk)} on disk", st.muted)
+        if m.compression() is .Some(x) { v.text("ratio", "Compression  ${std.text.fmt_f64_fixed(x, 1)}:1", st.muted) }
         let track = v.style(ui.Style { bg: .Some(i.track), radius: 3.0, clip_children: true })
         v.row("swapbar", ui.Box { w: .Fixed(120.0), h: .Fixed(8.0), style: track }) { mut v =>
             stripes(0.0, if m.swap_total == 0 { 0.0 } else { 120.0 * used.to_f32() / m.swap_total.to_f32() }, 8.0, i.swap, mut v)
@@ -573,6 +654,7 @@ priv fn settings(s: State, st: Styles, mut v: ui.View<Msg>) {
     v.text("columns", "Columns", st.muted)
     for i in 0..COLUMNS.len() {
         let col = COLUMNS[i]
+        if col.by is .Zswap && !s.has_zswap() { continue }
         check(col.title, !s.hidden.contains(col.by), .Column { by: col.by }, st, mut v)
     }
     if !s.unsaved.is_empty() { v.text("unsaved", s.unsaved, st.plain) }
@@ -588,7 +670,7 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) {
         v.button_box("name", if c.sort is .Name { "Name $arrow" } else { "Name" }, .Fill, .Fixed(20.0), left, .Sort { by: .Name })
         for i in 0..COLUMNS.len() {
             let col = COLUMNS[i]
-            if s.hidden.contains(col.by) { continue }
+            if !s.shows(col.by) { continue }
             v.col_ix(i, ui.Box { w: .Fixed(NUM_W) }) { mut v =>
                 v.button_box("sort", if c.sort == col.by { "$arrow ${col.title}" } else { col.title.clone() }, .Fill, .Fixed(20.0), right, .Sort { by: col.by })
             }
@@ -622,6 +704,7 @@ priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui
                         if !(row.branch is .Leaf) { v.on_click(.Toggle { key: row.key }) }
                         v.text("mark", match row.branch { .Leaf => "", .Closed => "▸", .Open => "▾" }, st.muted)
                     }
+                    icon(s, snap.processes[row.process].exe, mut v)
                     let quiet = row.dimmed || row.is_self
                     if row.is_self { v.text("text", "self", faint) } else { v.text("text", snap.processes[row.process].name, if quiet { faint } else { st.plain }) }
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
@@ -635,12 +718,17 @@ priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui
                     memscope.format.estimate(u.zswap, true)
                     memscope.format.estimate(u.swap, u.partial)
                 ]
-                for n in 0..cells.len() { if s.hidden.contains(COLUMNS[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(NUM_W) }) { mut v => v.text_box("n", cells[n], .Fill, .Hug, num) } }
+                for n in 0..cells.len() { if !s.shows(COLUMNS[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(NUM_W) }) { mut v => v.text_box("n", cells[n], .Fill, .Hug, num) } }
                 v.row("share", ui.Box { w: .Fixed(BAR_W), h: .Fixed(8.0), style: track }) { mut v => share(u, snap.system.total, st.ink, mut v) }
             }
         }
     }
     over
+}
+
+/// A program's icon, or the space for one, so that names stay in line.
+fn icon(s: State, exe: str, mut v: ui.View<Msg>) {
+    if s.icons.get_cloned(exe) is .Some(id) { v.image("icon", ui.Size { w: ICON, h: ICON }, id) } else { v.spacer("icon", .Fixed(ICON), .Hug) }
 }
 
 /// RAM, GPU and zswap, on a scale where the full width is all the machine's RAM. Then, striped, the

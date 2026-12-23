@@ -113,7 +113,7 @@
         installPhase = "rm -rf $TMPDIR/.cache/blood/pkgs/git; cp -r $TMPDIR/.cache/blood/pkgs $out";
         dontFixup = true;
         outputHashMode = "recursive";
-        outputHash = "sha256-YLhQD4Ogxaf9rVthm5HCqk8wKIgk6/r/5ZB+VLRBiD0=";
+        outputHash = "sha256-ktvRHfSEugpydJ4ExyYzQTW6J7tAsom6QHfVx0oV8mc=";
       };
 
       linkFlags = "--as-needed -lwgpu_native -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lharfbuzz -lfontconfig -lfreetype";

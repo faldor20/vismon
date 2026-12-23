@@ -59,18 +59,18 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
 
     v.row("graphs", ui.Box { gap: 2.0 * GAP }) { mut v =>
         v.col("memory", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
-            v.row("read", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.row("read", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 let u = if read is .Some(x) { x.usage } else { memscope.tree.Usage {} }
                 let some = read.is_some()
                 v.text_box("in", "In RAM  ${if some { memscope.format.size(u.in_ram()) } else { "" }}", .Fixed(98.0), .Hug, st.plain)
                 reading("ram", "RAM", if some { memscope.format.size(u.ram) } else { "" }, i.ram, false, .Fixed(90.0), st, mut v)
                 reading("gpu", "GPU", if u.gpu is .Some(g) { memscope.format.size(g) } else { "" }, i.gpu, false, .Fixed(90.0), st, mut v)
-                reading("zswap", "Zswap", if some { memscope.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v)
-                reading("swap", "Swap", if some { memscope.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(92.0), st, mut v)
+                if s.has_zswap() { reading("zswap", "Zswap", if some { memscope.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v) }
+                reading("swap", "Swap", if some { memscope.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(100.0), st, mut v)
             }
             let bands: Vec<Band> = [Band { color: i.swap, tops: move held }, Band { color: i.gpu, tops: move gpu }, Band { color: i.ram, tops: move ram }]
             if averaged { bands.insert(0, Band { color: i.peak, tops: move peak }) ?? () }
-            let g = Plot { since, span, top, labels: (memscope.format.size(top.to_u64()), memscope.format.size((top / 2.0).to_u64())), width: width - GUTTER, peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.size(x.peak_in_ram)) } else { .Some("") } }
+            let g = Plot { axes: Axes { since, span, top, width: width - GUTTER, height: PLOT_H }, labels: (memscope.format.size(top.to_u64()), memscope.format.size((top / 2.0).to_u64())), peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.size(x.peak_in_ram)) } else { .Some("") } }
             plot(g, steps, bands, .Some(Band { color: i.swap, tops: move swap }), s, st, mut v)
         }
         v.col("cpu", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
@@ -82,7 +82,7 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
             }
             let bands: Vec<Band> = [Band { color: i.cpu, tops: move cpu }]
             if averaged { bands.insert(0, Band { color: i.peak, tops: move peak_cpu }) ?? () }
-            let g = Plot { since, span, top: cpu_top, labels: (memscope.format.percent(cpu_top), memscope.format.percent(cpu_top / 2.0)), width: width - GUTTER, peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.percent(x.peak_cpu)) } else { .Some("") } }
+            let g = Plot { axes: Axes { since, span, top: cpu_top, width: width - GUTTER, height: PLOT_H }, labels: (memscope.format.percent(cpu_top), memscope.format.percent(cpu_top / 2.0)), peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.percent(x.peak_cpu)) } else { .Some("") } }
             plot(g, steps, bands, .None, s, st, mut v)
         }
     }
@@ -99,6 +99,7 @@ priv fn titlebar(d: Selected, s: State, st: Styles, mut v: ui.View<Msg>) {
     let off = v.style(ui.Style { color: .Some(i.t.muted), hover_color: .Some(i.t.text), radius: 4.0, pad: ui.Insets.zero(), font })
     let group = v.style(ui.Style { bg: .Some(i.t.surface), radius: 5.0, pad: ui.Insets.all(2.0) })
     v.row("title", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        if s.icons.contains(d.process.exe) { icon(s, d.process.exe, mut v) }
         v.text("name", d.process.name, st.strong)
         v.text("pid", "pid ${d.key.pid}${if d.exited { ", exited" } else { "" }}", st.muted)
         if !d.exited { endings(d, st, mut v) }
@@ -178,8 +179,12 @@ priv fn facts(d: Selected, uptime: u64) -> str {
 /// One value for each step of a graph.
 priv struct Band { color: ui.Color, tops: Vec<f64> }
 
+/// What a graph's edges stand for: `span` nanoseconds from `since` across, and 0 to `top` up.
+@derive(Copy)
+struct Axes { since: i64, span: u64, top: f64, width: f32, height: f32 }
+
 /// `peak` is its reading, when the bands start with one.
-priv struct Plot { since: i64, span: u64, top: f64, labels: (str, str), width: f32, peak: Option<str> }
+priv struct Plot { axes: Axes, labels: (str, str), peak: Option<str> }
 
 /// Draws `bands` from the baseline up, each over the one before it, so a stack is given as running
 /// totals with the tallest first. Values are drawn as steps, not joined by slopes, so a graph shows
@@ -193,31 +198,31 @@ priv fn plot(g: Plot, steps: Vec<memscope.history.Step>, bands: Vec<Band>, line:
             v.spacer("gap", .Hug, .Fixed(PLOT_H / 2.0 - 23.0))
             v.text_box("half", g.labels.1, .Fixed(GUTTER - 8.0), .Hug, st.num_faint)
         }
-        v.col("area", ui.Box { w: .Fixed(g.width), h: .Fixed(PLOT_H + 1.0), style: clip }) { mut v =>
-            for n in 0..3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, PLOT_H * n.to_f32() / 2.0, g.width, 1.0), fill: i.track }) }
+        v.col("area", ui.Box { w: .Fixed(g.axes.width), h: .Fixed(PLOT_H + 1.0), style: clip }) { mut v =>
+            for n in 0..3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, PLOT_H * n.to_f32() / 2.0, g.axes.width, 1.0), fill: i.track }) }
             for b in bands {
-                for r in runs(g, steps, b.tops) {
+                for r in runs(g.axes, steps, b.tops) {
                     // The overlap hides the seam between two edges that share a pixel.
                     if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, PLOT_H - r.h, r.w + 0.7, r.h), fill: b.color }) }
                 }
             }
             if line is .Some(b) && largest(b.tops) > 0.0 {
-                let across = runs(g, steps, b.tops)
+                let across = runs(g.axes, steps, b.tops)
                 // An outline first, as the line can cross an area of its own colour.
                 trace(across, 4.0, i.t.bg, mut v)
                 trace(across, 2.0, b.color, mut v)
             }
-            if s.cross is .Some(x) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x * g.width, g.width - 1.0), 0.0, 1.0, PLOT_H), fill: i.t.text }) }
+            if s.cross is .Some(x) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x * g.axes.width, g.axes.width - 1.0), 0.0, 1.0, PLOT_H), fill: i.t.text }) }
         }
         v.on_input { move e => match e.kind {
-            .Move => .Send(.Cross { at: .Some(std.num.max(0.0, std.num.min(e.x / g.width, 1.0))) })
+            .Move => .Send(.Cross { at: .Some(std.num.max(0.0, std.num.min(e.x / g.axes.width, 1.0))) })
             .Leave => .Send(.Cross { at: .None })
             _ => .Pass
         } }
     }
     v.row("times", ui.Box { align: .Center }) { mut v =>
         v.spacer("gutter", .Fixed(GUTTER), .Hug)
-        v.text_box("from", "${memscope.format.duration(g.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
+        v.text_box("from", "${memscope.format.duration(g.axes.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
         v.spacer("before", .Fill, .Hug)
         if g.peak is .Some(x) { reading("peak", "Peak", x, i.peak, false, .Fixed(100.0), st, mut v) }
         v.spacer("gap", .Fill, .Hug)
@@ -239,14 +244,14 @@ priv fn trace(across: Vec<ui.Rect>, thick: f32, color: ui.Color, mut v: ui.View<
 
 /// The steps as boxes, `h` measured up from the baseline, with neighbours of the same height joined:
 /// most memory use is flat.
-priv fn runs(g: Plot, steps: Vec<memscope.history.Step>, tops: Vec<f64>) -> Vec<ui.Rect> {
+fn runs(a: Axes, steps: Vec<memscope.history.Step>, tops: Vec<f64>) -> Vec<ui.Rect> {
     let out: Vec<ui.Rect> = []
-    let scale = g.width.to_f64() / g.span.to_f64()
+    let scale = a.width.to_f64() / a.span.to_f64()
     let ended: u64 = 0
     for n in 0..steps.len() {
-        let x0 = std.num.max((steps[n].from.to_i64() - g.since).to_f64() * scale, 0.0).to_f32()
-        let x1 = ((steps[n].to.to_i64() - g.since).to_f64() * scale).to_f32()
-        let h = ((std.num.min(tops[n] / g.top, 1.0) * PLOT_H.to_f64() * 2.0).round() / 2.0).to_f32()
+        let x0 = std.num.max((steps[n].from.to_i64() - a.since).to_f64() * scale, 0.0).to_f32()
+        let x1 = ((steps[n].to.to_i64() - a.since).to_f64() * scale).to_f32()
+        let h = ((std.num.min(tops[n] / a.top, 1.0) * a.height.to_f64() * 2.0).round() / 2.0).to_f32()
         let k = out.len()
         if k > 0 && ended == steps[n].from && out[k - 1].h == h { out[k - 1].w = x1 - out[k - 1].x } else { out.push(ui.Rect.new(x0, 0.0, x1 - x0, h)) }
         ended = steps[n].to
@@ -254,7 +259,7 @@ priv fn runs(g: Plot, steps: Vec<memscope.history.Step>, tops: Vec<f64>) -> Vec<
     move out
 }
 
-priv fn largest(xs: Vec<f64>) -> f64 { xs.fold(0.0) { a, b => std.num.max(a, b) } }
+fn largest(xs: Vec<f64>) -> f64 { xs.fold(0.0) { a, b => std.num.max(a, b) } }
 
 /// A power of two, so that half of it reads as a whole number too.
 priv fn memory_ceiling(kib: f64) -> f64 {

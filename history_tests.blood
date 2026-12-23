@@ -89,3 +89,17 @@ test "stored CPU rounds to the same percentage as the live figure" {
     h.see(s, .None)
     assert memscope.format.percent(h.steps(PARENT, false, .Minute)[0].usage.cpu ?? 0.0) == memscope.format.percent(6.46)
 }
+
+test "the machine's CPU goes back 5 minutes, and says nothing where it wasn't measured" {
+    let h = History.new()
+    h.see(snap(0, 1, false), .None)
+    assert h.load().is_empty()
+    for n in 1..400 {
+        let s = snap(n, 1, false)
+        s.system.cpu = if n == 398 { .None } else { .Some(n.to_f64() / 10.0) }
+        h.see(s, .None)
+    }
+    let l = h.load()
+    assert l.len() == 299 && l[0].to == 100 * SECOND && l[0].from == 99 * SECOND
+    assert l[297].from == 396 * SECOND && l[298].from == 398 * SECOND && l[298].usage.cpu == .Some(39.9)
+}

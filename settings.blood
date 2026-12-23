@@ -42,10 +42,21 @@ priv fn file() -> Option<str> needs { std.sys.Env } {
 
 /// Whether the desktop asks for a dark theme, from the settings portal. Dark when nothing answers.
 pub fn prefers_dark() -> bool needs { std.sys.Process } {
-    let ask = std.sys.argv_command(["busctl", "--user", "--timeout=1", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "ReadOne", "ss", "org.freedesktop.appearance", "color-scheme"])
-    // It prints `v u N`, where 2 is a preference for light.
-    try { !std.sys.Process.run(std.sys.Command { stderr: .Null, ..ask })?.stdout.trim().ends_with(" 2") } catch {
-        std.sys.IoError { .. } => true
-        std.sys.Nonzero { .. } => true
-    }
+    // It answers `v u N`, where 2 is a preference for light.
+    let answer = portal("org.freedesktop.appearance", "color-scheme") ?? return true
+    !answer.ends_with(" 2")
+}
+
+/// The name of the desktop's icon theme, or the one every app adds its icon to when nothing answers.
+pub fn icon_theme() -> str needs { std.sys.Process } {
+    // It answers `v s "NAME"`.
+    let parts = (portal("org.gnome.desktop.interface", "icon-theme") ?? "").split("\"")
+    if parts.len() == 3 { parts[1].clone() } else { "hicolor" }
+}
+
+/// One of the desktop's settings, as `busctl` prints it.
+priv fn portal(group: str, key: str) -> Option<str> needs { std.sys.Process } {
+    let ask = std.sys.argv_command(["busctl", "--user", "--timeout=1", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "ReadOne", "ss", group.clone(), key.clone()])
+    let done = (try std.sys.Process.run(std.sys.Command { stdout: .Capture, stderr: .Null, ..ask })).ok() ?? return .None
+    .Some(done.stdout.trim())
 }

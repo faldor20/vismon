@@ -46,7 +46,7 @@ pub struct Process {
     pub partial: bool
 }
 
-/// Where the machine's RAM is, in KiB. `apps` to `other` add up to `total`.
+/// Where the machine's RAM is, in KiB, and how busy its cores are. `apps` to `other` add up to `total`.
 @derive(Copy, std.Json)
 pub struct System {
     pub total: u64
@@ -57,6 +57,8 @@ pub struct System {
     pub gpu_estimated: bool
     pub kernel: u64
     pub zswap: u64
+    /// Whether the machine uses zswap at all: it's turned on, or was and still holds something.
+    pub has_zswap: bool = false
     pub cache: u64
     pub free: u64
     pub other: u64
@@ -67,6 +69,14 @@ pub struct System {
     /// The most that can be on the swap device. The rest of the used swap is compressed, back in
     /// RAM with its slot kept, or all zeros and stored nowhere.
     pub swap_on_disk: u64
+    pub cores: u32 = 0
+    /// Percent of all cores together since the last tick, absent on the first.
+    pub cpu: Option<f64> = .None
+}
+
+/// How many times smaller zswap makes what it holds, while it holds anything.
+pub fn System.compression(s: System) -> Option<f64> {
+    if s.zswap == 0 || s.swap_compressed == 0 { .None } else { .Some(s.swap_compressed.to_f64() / s.zswap.to_f64()) }
 }
 
 @derive(std.Json)
@@ -159,6 +169,8 @@ pub struct Collector {
     priv compositor: Option<u32>
     priv uid: u64
     priv ticked_at: Option<u64> = .None
+    /// The cores' work at the last tick.
+    priv load: Option<memscope.procfs.Load> = .None
     priv scanned_at: Option<u64> = .None
     priv full_scan_at: Option<u64> = .None
     /// The machine's GPU memory when every client was last read.
@@ -231,7 +243,11 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     let written = memscope.procfs.counter(c.buf, b"pswpout") * PAGE_KIB
     let _ = load("/proc/meminfo", mut c.buf)
     let machine = system(c.buf, attributed, written)
-    if rescanned || apart(machine.zswap, c.zswap_total) >= BIG_CHANGE_KIB {
+    if load("/proc/swaps", mut c.buf) is .Read { machine.swap_on_disk = std.num.min(machine.swap_on_disk, memscope.procfs.disk_swap(c.buf)) }
+    let _ = load("/sys/module/zswap/parameters/enabled", mut c.buf)
+    machine.has_zswap = memscope.procfs.switched_on(c.buf) || machine.zswap > 0
+    c.measure_load(mut machine)
+    if (rescanned && (machine.has_zswap || c.zswap_total > 0)) || apart(machine.zswap, c.zswap_total) >= BIG_CHANGE_KIB {
         c.zswap_total = machine.zswap
         c.measure_zswap(mut procs)
     }
@@ -260,6 +276,17 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     c.known.clear()
     for p in move procs { c.known.insert(p.key.pid, move p) }
     move snap
+}
+
+priv fn Collector.measure_load(mut c: Collector, mut machine: System) needs { std.sys.Fs } {
+    let _ = load("/proc/stat", mut c.buf)
+    let l = memscope.procfs.load(c.buf) ?? return ()
+    machine.cores = l.cores
+    if c.load is .Some(last) && l.all > last.all {
+        // The kernel's idle times can step back a little, which makes the rest seem to jump.
+        machine.cpu = .Some(std.num.min(100.0 * l.busy.saturating_sub(last.busy).to_f64() / (l.all - last.all).to_f64(), 100.0))
+    }
+    c.load = .Some(l)
 }
 
 /// Which processes' descriptors to look through.

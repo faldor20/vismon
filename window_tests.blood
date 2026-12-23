@@ -86,3 +86,25 @@ test "Kill always asks, and Quit only when it would end the session" {
     s.press([.Confirm])
     assert s.ending.is_none() && s.sending.is_some()
 }
+
+test "each program's icon is asked for once" {
+    let s = desktop()
+    let sought = Sought {}
+    assert [p.exe.clone() for p in s.unsought(mut sought)] == ["/10", "/5", "/20", "/30"]
+    s.press([.Move { by: 1 }, .Into])
+    assert [p.exe.clone() for p in s.unsought(mut sought)] == ["/11"]
+    assert s.unsought(mut sought).is_empty()
+}
+
+test "Zswap has no column, and can't be sorted by, where it isn't used" {
+    let s = desktop()
+    assert !s.shows(.Zswap) && s.shows(.Swap)
+    s.choice.sort = .Zswap
+    let snap = s.snap.take() ?? return ()
+    snap.system.has_zswap = true
+    s.receive(snap.clone())
+    assert s.shows(.Zswap) && s.choice.sort is .Zswap
+    snap.system.has_zswap = false
+    s.receive(move snap)
+    assert !s.shows(.Zswap) && s.choice.sort is .InRam
+}

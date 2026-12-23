@@ -151,6 +151,60 @@ test "cpu is a share of one core between ticks" {
     }
 }
 
+test "the machine's CPU is a share of all cores between ticks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        let c = Collector.open(.None)
+        assert tick(mut c).system.cpu.is_none()
+        put("/proc/stat", "cpu 100 0 0 900 0 0 0 0 0 0\ncpu0 0\ncpu1 0\n")?
+        let first = tick(mut c).system
+        assert first.cpu.is_none() && first.cores == 2
+        put("/proc/stat", "cpu 150 0 0 1050 0 0 0 0 0 0\ncpu0 0\ncpu1 0\n")?
+        assert tick(mut c).system.cpu == .Some(25.0)
+        // Nothing has passed, then idle time steps back.
+        assert tick(mut c).system.cpu.is_none()
+        put("/proc/stat", "cpu 170 0 0 1040 0 0 0 0 0 0\ncpu0 0\ncpu1 0\n")?
+        assert tick(mut c).system.cpu == .Some(100.0)
+    }
+}
+
+test "swap on zram isn't on disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        put("/proc/vmstat", "pswpout 1000\n")?
+        put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 500 100 100\n")?
+        let c = Collector.open(.None)
+        assert tick(mut c).system.swap_on_disk == 0
+        put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 400 80 100\n/swapfile file 100 20 -2\n")?
+        assert tick(mut c).system.swap_on_disk == 20
+    }
+}
+
+test "zswap is in use while it's on, or off but not yet empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        let c = Collector.open(.None)
+        assert tick(mut c).system.has_zswap
+        put("/proc/meminfo", "MemTotal: 1000 kB\nZswap: 0 kB\n")?
+        assert !tick(mut c).system.has_zswap
+        std.sys.Fs.make_dir_all("/sys/module/zswap/parameters")?
+        put("/sys/module/zswap/parameters/enabled", "N\n")?
+        assert !tick(mut c).system.has_zswap
+        put("/sys/module/zswap/parameters/enabled", "Y\n")?
+        assert tick(mut c).system.has_zswap
+    }
+}
+
+test "compression compares swap in zswap with the RAM it takes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        let c = Collector.open(.None)
+        assert tick(mut c).system.compression().is_none()
+        put("/proc/meminfo", "MemTotal: 1000 kB\nSwapTotal: 500 kB\nSwapFree: 400 kB\nZswap: 30 kB\nZswapped: 75 kB\n")?
+        assert tick(mut c).system.compression() == .Some(2.5)
+    }
+}
+
 test "a reused PID starts afresh" {
     provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
         machine()?

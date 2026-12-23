@@ -1,0 +1,84 @@
+namespace memscope.icons
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn install(share: str, id: str, keys: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$share/applications/$id.desktop", "# A comment = ignored\n[Desktop Entry]\n$keys\n[Desktop Action new]\nIcon=wrong\n")?
+}
+
+/// A theme that inherits from another, and the fallback, each with an icon of one size or more.
+priv fn themes() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/usr/icons/Mine/index.theme", "[Icon Theme]\nInherits=Base,hicolor\n[16/apps]\nContext=Applications\nSize=16\n[16@2/apps]\nContext=Applications\nSize=16\nScale=2\n[24/places]\nContext=Places\nSize=24\n")?
+    put("/usr/icons/Base/index.theme", "[Icon Theme]\nInherits=Mine\n[24/apps]\nContext=Applications\nSize=24\n")?
+    put("/usr/icons/hicolor/index.theme", "[Icon Theme]\n[24/apps]\nContext=Applications\nSize=24\n[256/apps]\nContext=Applications\nSize=256\n")?
+}
+
+priv fn opened() -> Finder needs { std.sys.Fs } { Finder.open(Desktop { theme: "Mine", shares: ["/home", "/usr"] }) }
+
+priv fn at(f: Finder, exe: str) -> str needs { std.sys.Fs } { f.find(Program { exe: exe.clone() }, 24) ?? "" }
+
+test "a program is matched by entry id, command or window class, and shortcuts are left out" {
+    provide { std.sys.MemFs } {
+        themes()?
+        for icon in ["evince", "files", "code", "browser", "game"] { put("/usr/icons/hicolor/24/apps/$icon.png", "")? }
+        install("/usr", "org.gnome.Evince", "Icon=evince\nExec=/opt/viewer %U")?
+        install("/usr", "file-manager", "Icon = files\nExec=\"/opt/my apps/nautilus\" --new-window")?
+        install("/usr", "editor", "Icon=code\nExec=\"/opt/my apps/code\" %F")?
+        install("/usr", "web-page", "Icon=game\nExec=browser --app-id=1")?
+        install("/usr", "web", "Icon=browser\nExec=start-web\nStartupWMClass=Browser")?
+        let f = opened()
+        assert at(f, "/bin/evince") == "/usr/icons/hicolor/24/apps/evince.png"
+        assert at(f, "/bin/.evince-wrapped") == at(f, "/bin/viewer") && at(f, "/bin/viewer") == at(f, "/bin/evince")
+        assert at(f, "/bin/code") == "/usr/icons/hicolor/24/apps/code.png"
+        assert at(f, "/bin/browser") == "/usr/icons/hicolor/24/apps/browser.png"
+        assert at(f, "/bin/nautilus") == "" && at(f, "/bin/bash") == "" && at(f, "") == ""
+    }
+}
+
+test "the theme comes first, then those it inherits from, and the closest size that needn't be stretched" {
+    provide { std.sys.MemFs } {
+        themes()?
+        for id in ["a", "b", "c", "d"] { install("/usr", id, "Icon=$id")? }
+        for path in ["Mine/16/apps/a.svg", "Mine/16@2/apps/a.svg", "Base/24/apps/a.svg", "Base/24/apps/b.svg", "hicolor/24/apps/b.png", "hicolor/256/apps/c.png", "Mine/16/apps/d.png", "Mine/24/places/d.png"] { put("/usr/icons/$path", "")? }
+        let f = opened()
+        assert at(f, "/bin/a") == "/usr/icons/Mine/16@2/apps/a.svg"
+        assert at(f, "/bin/b") == "/usr/icons/Base/24/apps/b.svg"
+        assert at(f, "/bin/c") == "/usr/icons/hicolor/256/apps/c.png"
+        assert at(f, "/bin/d") == "/usr/icons/Mine/16/apps/d.png"
+    }
+}
+
+test "the user's own entry wins, and an icon can be a path" {
+    provide { std.sys.MemFs } {
+        themes()?
+        put("/home/me.png", "")?
+        install("/usr", "app", "Icon=/usr/gone.png")?
+        assert at(opened(), "/bin/app") == ""
+        install("/home", "app", "Icon=/home/me.png")?
+        assert at(opened(), "/bin/app") == "/home/me.png"
+    }
+}
+
+test "a Nix package's only icon stands for all its programs, installed or not" {
+    provide { std.sys.MemFs } {
+        themes()?
+        let share = "/nix/store/abc-chrome/share"
+        install(share, "google-chrome", "Icon=google-chrome\nExec=google-chrome-stable %U")?
+        put("$share/icons/hicolor/256/apps/google-chrome.png", "")?
+        assert at(opened(), "/nix/store/abc-chrome/share/google/chrome") == "$share/icons/hicolor/256/apps/google-chrome.png"
+        install(share, "other", "Icon=other")?
+        assert at(opened(), "/nix/store/abc-chrome/share/google/chrome") == ""
+    }
+}
+
+test "a symbolic icon isn't used" {
+    provide { std.sys.MemFs } {
+        themes()?
+        put("/usr/icons/hicolor/24/apps/x-symbolic.svg", "")?
+        install("/usr", "x", "Icon=x-symbolic")?
+        assert at(opened(), "/bin/x") == ""
+    }
+}

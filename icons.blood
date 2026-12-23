@@ -1,0 +1,245 @@
+/// Finds and draws the icons of programs. A program is matched to a desktop entry, as launchers show,
+/// and the entry's icon is looked up in the user's icon theme (freedesktop.org's Desktop Entry and
+/// Icon Theme specifications).
+namespace memscope.icons
+
+/// What the window asks for.
+pub struct Request {
+    pub window: u64
+    /// The width and height of an icon in pixels.
+    pub side: u32
+    pub programs: Vec<Program>
+}
+
+/// `exe` is its file.
+pub struct Program { pub exe: str }
+
+/// An icon, `side` pixels square, as straight-alpha RGBA.
+pub struct Icon { pub exe: str, pub side: u32, pub pixels: Vec<u8> }
+
+/// Where this desktop keeps icons. Read before starting the thread, which can't reach the environment.
+pub struct Desktop {
+    pub theme: str
+    /// The folders that hold `applications` and `icons`, the user's own first.
+    pub shares: Vec<str>
+}
+
+/// An event kind `ui` doesn't know, so it wakes the window and does nothing else.
+const ICONS_READY: u64 = 0x4D54
+
+/// Answers requests until `requests` closes. Programs without an icon are left out of the answer.
+/// It runs on its own thread because the files are often not in memory yet.
+pub fn run(desktop: Desktop, requests: std.sync.Channel<Request>, icons: std.sync.Channel<Icon>) needs { memscope.sampler.Wake, std.sys.Fs } {
+    let finder: Option<Finder> = .None
+    loop {
+        let r = requests.recv() catch { std.sync.ChannelClosed { .. } => return () }
+        let f = move finder.take() ?? Finder.open(desktop)
+        let any = false
+        for p in r.programs {
+            let path = f.find(p, r.side) ?? continue
+            let pixels = draw(path, r.side) ?? continue
+            if icons.try_send(Icon { exe: p.exe.clone(), side: r.side, pixels: move pixels }).is_err() { return () }
+            any = true
+        }
+        if any { let _ = memscope.sampler.Wake.post_event(r.window, ICONS_READY, 0, 0, 0) }
+        finder = .Some(move f)
+    }
+}
+
+/// The part of a desktop entry that matters here.
+priv struct Entry {
+    /// The file's name without `.desktop`, such as `org.gnome.Evince`.
+    id: str
+    icon: str
+    /// The program it starts, when it starts it with no arguments of its own. With some it can be a
+    /// shortcut to one page or game, whose icon isn't the program's.
+    program: str
+    class: str
+}
+
+/// A folder of a theme, relative to it.
+priv struct Folder { path: str, side: u32 }
+
+priv struct Theme {
+    /// Where the theme is installed. Its folders can be spread over several places.
+    roots: Vec<str>
+    folders: Vec<Folder>
+}
+
+pub struct Finder {
+    priv entries: Vec<Entry>
+    /// The user's theme, those it inherits from, then the one every app installs its icon to.
+    priv themes: Vec<Theme> = []
+    priv shares: Vec<str>
+}
+
+const FALLBACK: str = "hicolor"
+
+pub fn Finder.open(desktop: Desktop) -> Finder needs { std.sys.Fs } {
+    let shares = desktop.shares.clone()
+    let theme = desktop.theme.clone()
+    let entries: Vec<Entry> = []
+    for share in shares { for e in entries_in(share) { entries.push(e.clone()) } }
+    let f = Finder { entries: move entries, shares: move shares }
+    let names: Vec<str> = [theme.clone()]
+    let n: u64 = 0
+    while n < names.len() {
+        for up in f.load(names[n]) { if up != FALLBACK && !names.contains(up) { names.push(up.clone()) } }
+        n += 1
+    }
+    if theme != FALLBACK { let _ = f.load(FALLBACK) }
+    move f
+}
+
+pub fn desktop() -> Desktop needs { std.sys.Env, std.sys.Process } {
+    let own = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(std.sys.home_dir() ?? "/", ".local/share")
+    let shares: Vec<str> = [move own]
+    for dir in (std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share").split(":") {
+        let path = dir.strip_suffix("/") ?? dir.clone()
+        if !path.is_empty() && !shares.contains(path) { shares.push(move path) }
+    }
+    Desktop { theme: memscope.settings.icon_theme(), shares: move shares }
+}
+
+priv fn entries_in(share: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for file in std.sys.Fs.list("$share/applications") ?? [] {
+        let id = file.name.strip_suffix(".desktop") ?? continue
+        let text = std.sys.Fs.read_text("$share/applications/${file.name}") ?? continue
+        if entry(id, text) is .Some(e) { out.push(e.clone()) }
+    }
+    move out
+}
+
+priv fn entry(id: str, text: str) -> Option<Entry> {
+    for s in sections(text) {
+        if s.name != "Desktop Entry" { continue }
+        let icon = s.get("Icon")
+        // Symbolic icons are masks to be coloured in, and black as they are.
+        if icon.is_empty() || icon.ends_with("-symbolic") { return .None }
+        return .Some(Entry { id: id.clone(), icon, program: plain_program(s.get("Exec")), class: s.get("StartupWMClass") })
+    }
+    .None
+}
+
+priv fn plain_program(exec: str) -> str {
+    let quoted = exec.starts_with("\"")
+    let from: u64 = if quoted { 1 } else { 0 }
+    let to = exec.find_from(if quoted { "\"" } else { " " }, from) ?? exec.len()
+    for word in exec[std.num.min(to + from, exec.len())..].clone().split(" ") {
+        if !word.is_empty() && !word.starts_with("%") { return "" }
+    }
+    file_name(exec[from..to].clone())
+}
+
+/// A group of an `ini`-like file.
+priv struct Section { name: str, keys: Map<str, str> = Map.new() }
+
+priv fn Section.get(s: Section, key: str) -> str { s.keys.get_cloned(key) ?? "" }
+
+priv fn sections(text: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") && line.ends_with("]") { out.push(Section { name: line[1..line.len() - 1].clone() }); continue }
+        let eq = line.find("=") ?? continue
+        if out.is_empty() || line.starts_with("#") { continue }
+        out[out.len() - 1].keys.insert(line[..eq].clone().trim(), line[eq + 1..].clone().trim())
+    }
+    move out
+}
+
+/// Adds a theme if it's installed, and returns the names of those it inherits from.
+priv fn Finder.load(mut f: Finder, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let index = ""
+    for share in f.shares {
+        let root = "$share/icons/$name"
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        if index.is_empty() { index = std.sys.Fs.read_text("$root/index.theme") ?? "" }
+        roots.push(move root)
+    }
+    let folders: Vec<Folder> = []
+    let inherits: Vec<str> = []
+    for s in sections(index) {
+        if s.name == "Icon Theme" { inherits = [n.trim() for n in s.get("Inherits").split(",") if !n.trim().is_empty()] }
+        if s.get("Context") != "Applications" { continue }
+        let size = std.num.parse_u64(s.get("Size")) ?? continue
+        let scale = std.num.parse_u64(s.get("Scale")) ?? 1
+        folders.push(Folder { path: s.name.clone(), side: (size * scale).to_u32() })
+    }
+    f.themes.push(Theme { roots: move roots, folders: move folders })
+    move inherits
+}
+
+/// The file of a program's icon, best suited to being drawn `side` pixels wide.
+pub fn Finder.find(f: Finder, p: Program, side: u32) -> Option<str> needs { std.sys.Fs } {
+    let name = memscope.procfs.tidy(file_name(p.exe))
+    let package = package_share(p.exe)
+    let bundled: Vec<Entry> = if package is .Some(share) { entries_in(share) } else { [] }
+    let icon = match_name(bundled, name) ?? match_name(f.entries, name) ?? only_icon(bundled)?
+    if icon.starts_with("/") { return if std.sys.Fs.exists(icon) ?? false { .Some(icon) } else { .None } }
+    for t in f.themes { if t.find(.None, icon, side) is .Some(path) { return .Some(path) } }
+    // A program that isn't installed, only run, has its icon in its own package.
+    if package is .Some(share) { return f.themes[f.themes.len() - 1].find(.Some("$share/icons/$FALLBACK"), icon, side) }
+    .None
+}
+
+/// The entry that is most surely for the program called `name`.
+priv fn match_name(entries: Vec<Entry>, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    for rank in 0..4 {
+        for e in entries {
+            let key = match rank { 0 => e.id.clone(), 1 => last_part(e.id), 2 => e.program.clone(), _ => e.class.clone() }
+            if std.text.eq_ignore_ascii_case(key, name) { return .Some(e.icon.clone()) }
+        }
+    }
+    .None
+}
+
+/// The icon all of a package's entries share. It stands for the package's other programs too, such as
+/// `chrome`, which Google Chrome's entry starts through a script of another name.
+priv fn only_icon(entries: Vec<Entry>) -> Option<str> {
+    if entries.is_empty() { return .None }
+    for e in entries { if e.icon != entries[0].icon { return .None } }
+    .Some(entries[0].icon.clone())
+}
+
+/// The `share` folder of the Nix package a program belongs to.
+priv fn package_share(exe: str) -> Option<str> {
+    let store = "/nix/store/"
+    if !exe.starts_with(store) { return .None }
+    let end = exe.find_from("/", store.len()) ?? return .None
+    .Some("${exe[..end]}/share")
+}
+
+priv fn Theme.find(t: Theme, extra: Option<str>, icon: str, side: u32) -> Option<str> needs { std.sys.Fs } {
+    let order: Vec<(u32, u64)> = [(misfit(t.folders[i].side, side), i) for i in 0..t.folders.len()]
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let roots = t.roots.clone()
+    if extra is .Some(root) { roots.push(root.clone()) }
+    for o in order { for root in roots { for kind in ["png", "svg"] {
+        let path = "$root/${t.folders[o.1].path}/$icon.$kind"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    } } }
+    .None
+}
+
+/// Shrinking an icon looks better than stretching one, and the less of either the better.
+priv fn misfit(have: u32, want: u32) -> u32 { if have >= want { have - want } else { 100_000 - have } }
+
+priv fn draw(path: str, side: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) ?? return .None
+    if path.ends_with(".svg") {
+        let s = svg.render(data, side.to_u64(), side.to_u64()) ?? return .None
+        return .Some(move s.pixels)
+    }
+    let whole = image.decode(data, image.Caps {}) ?? return .None
+    let fitted = image.resize(whole, side, side) ?? return .None
+    .Some(move fitted.pixels)
+}
+
+priv fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
+
+/// `Evince` in `org.gnome.Evince`.
+priv fn last_part(id: str) -> str { if (try id.rfind(".")).ok() is .Some(i) { id[i + 1..].clone() } else { id.clone() } }

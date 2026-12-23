@@ -70,6 +70,66 @@ pub fn size(text: [u8], key: [u8]) -> u64 { kib(value(text, key)) }
 /// The number on the `key ` line of a file that has no colons, such as `/proc/vmstat`, or 0.
 pub fn counter(text: [u8], key: [u8]) -> u64 { number(after(text, key, ' ')) }
 
+/// A kernel module's yes-or-no parameter.
+pub fn switched_on(text: [u8]) -> bool { text.starts_with(b"Y") }
+
+/// The used swap in `/proc/swaps`, in KiB, without that on zram, whose devices are themselves in RAM.
+pub fn disk_swap(text: [u8]) -> u64 {
+    let used: u64 = 0
+    // The first line is a heading. The columns are file, type, size, used and priority.
+    let at = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        if !line.starts_with(b"/dev/zram") { used += number(column(line, 3)) }
+        at = end + 1
+    }
+    used
+}
+
+/// The `n`th word of a line, counted from 0.
+priv fn column(line: [u8], n: u64) -> [u8] from { line } {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < line.len() {
+        while at < line.len() && blank(line[at]) { at += 1 }
+        let start = at
+        while at < line.len() && !blank(line[at]) { at += 1 }
+        if seen == n { return line[start..at] }
+        seen += 1
+    }
+    line[..0]
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// What the machine's cores have done since boot, in clock ticks of all of them together.
+@derive(Copy, Eq, Show)
+pub struct Load { pub busy: u64, pub all: u64, pub cores: u32 }
+
+/// `/proc/stat`, whose first line sums the lines for each core after it.
+pub fn load(text: [u8]) -> Option<Load> {
+    let sum = after(text, b"cpu", ' ')
+    if sum.is_empty() { return .None }
+    let l = Load { busy: 0, all: 0, cores: 0 }
+    let at: u64 = 0
+    // user nice system idle iowait irq softirq steal. The guest times after them are in user and nice.
+    for field in 0..8 {
+        if at >= sum.len() { break }
+        let end = std.bytes.find_byte(sum, at, sum.len(), ' ')
+        let ticks = number(sum[at..end])
+        l.all += ticks
+        if field != 3 && field != 4 { l.busy += ticks }
+        at = end + 1
+    }
+    at = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    while at < text.len() && text[at..].starts_with(b"cpu") {
+        l.cores += 1
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+    }
+    .Some(l)
+}
+
 /// Whole seconds from `/proc/uptime`.
 pub fn uptime(text: [u8]) -> u64 { number(text) }
 
@@ -170,7 +230,7 @@ pub fn display_name(raw: [u8], comm: str) -> str {
 }
 
 /// Undoes what wrappers and login shells do to a program's name.
-priv fn tidy(name: str) -> str {
+pub fn tidy(name: str) -> str {
     let s = name.clone()
     while s.starts_with(".") && s.ends_with("-wrapped") { s = s[1..s.len() - 8].clone() }
     if s.starts_with("-") { s = s[1..].clone() }

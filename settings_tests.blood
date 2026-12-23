@@ -21,3 +21,24 @@ test "missing and unknown settings are fine, and a broken file gives the default
         assert load() == Settings {}
     }
 }
+
+/// A desktop whose portal prints this file, and only when its answer is captured.
+priv layer Portal: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let text = if cmd.stdout is .Capture { std.sys.Fs.read_text("/portal") ?? "" } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: move text, stderr: "" }
+    }
+    ..
+}
+
+test "the desktop's theme and icons are read from the portal" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Portal } {
+        assert prefers_dark() && icon_theme() == "hicolor"
+        std.sys.Fs.write("/portal", std.bytes.of_str("v u 2\n"))?
+        assert !prefers_dark()
+        std.sys.Fs.write("/portal", std.bytes.of_str("v u 1\n"))?
+        assert prefers_dark()
+        std.sys.Fs.write("/portal", std.bytes.of_str("v s \"Papirus-Dark\"\n"))?
+        assert icon_theme() == "Papirus-Dark"
+    }
+}

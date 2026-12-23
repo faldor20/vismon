@@ -48,17 +48,17 @@ One window: system bar on top, process table below, detail pane under it when a 
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ RAM  21.3 / 30.9 GB                                    9.8 available │
-│ [apps ▒▒▒▒|GPU ████████|kernel ▒|zswap ▒▒|cache ░░░░░|free        ]  │
-│ Swap 10.1 G, 0 on disk  [██████              ]                       │
+│ RAM  21.3 / 30.9 GB                   9.8 available   CPU  26%       │
+│ [apps ▒▒▒▒|GPU ███████|kernel ▒|zswap ▒▒|cache ░░|free] ┌──────────┐ │
+│ Swap 10.1 G, 0 on disk   Compression 2.6:1   [█████  ]  └▁▂▁▃▂▅▃▂▁▂┘ │
 ├──────────────────────────────────────────────────────────────────────┤
 │ [filter…]     Group: App ▾       [x] Roll up children    ⚙          │
 │ Name              CPU  In RAM   RAM   GPU  Zswap  Swap  Share of RAM │
-│ ▾ ardia      24   12%   7.1 G 1.9 G 4.8 G ~0.4 G 0.9 G  [███▌▒    ]  │
-│     ardia (gpu)    3%   4.5 G 0.1 G 4.4 G ~0.0 G 0.1 G  [██▎      ]  │
-│ ▸ t3code     31    8%   3.1 G 2.3 G 0.3 G ~0.5 G 1.0 G  [█▌▒      ]  │
+│ ▾ ◆ ardia    24   12%   7.1 G 1.9 G 4.8 G ~0.4 G 0.9 G  [███▌▒    ]  │
+│     ◆ ardia (gpu)  3%   4.5 G 0.1 G 4.4 G ~0.0 G 0.1 G  [██▎      ]  │
+│ ▸ ◆ t3code   31    8%   3.1 G 2.3 G 0.3 G ~0.5 G 1.0 G  [█▌▒      ]  │
 ├──────────────────────────────────────────────────────────────────────┤
-│ ardia (gpu)  pid 1830679   [Self|Total]          [1m] [10m] [6h]     │
+│ ◆ ardia (gpu)  pid 1830679 [Self|Total]          [1m] [10m] [6h]     │
 │ Memory (stacked RAM, GPU, Zswap; swap line)    CPU                   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -79,7 +79,15 @@ Segments come from `/proc/meminfo` and must add up to `MemTotal`:
 
 On the reference machine these fields left 0.6 GB in Other. The table's RAM column will not sum to Apps, because PSS includes mapped file pages. Hovering a segment's legend entry explains it in the status line.
 
-Used swap is not the same as disk use. The kernel gives every swapped page a slot, including pages that zswap holds in RAM, pages since read back, and all-zero pages that are stored nowhere. On the reference machine 10 GB of swap was in use and nothing had ever been written to disk: 7.7 GB was compressed into 2.9 GB of RAM. The swap line therefore also shows how much can be on disk: used swap less `Zswapped` and `SwapCached`, and never more than `pswpout` in `/proc/vmstat`. This assumes the swap device is a disk, not zram.
+Used swap is not the same as disk use. The kernel gives every swapped page a slot, including pages that zswap holds in RAM, pages since read back, and all-zero pages that are stored nowhere. On the reference machine 10 GB of swap was in use and nothing had ever been written to disk: 7.7 GB was compressed into 2.9 GB of RAM. The swap line therefore also shows how much can be on disk: used swap less `Zswapped` and `SwapCached`, and never more than `pswpout` in `/proc/vmstat`. Swap on zram devices, listed in `/proc/swaps`, isn't counted as on disk either.
+
+Everything about zswap is hidden on machines that don't use it: the segment, the column and its setting, the pane's reading and the explanations. A machine uses zswap if `/sys/module/zswap/parameters/enabled` is `Y` or its pool isn't empty yet.
+
+Known limit: zram isn't accounted for beyond that. The RAM it takes is in Other, and it has no compression ratio.
+
+**Compression** is `Zswapped ÷ Zswap`: how many times smaller zswap makes the pages it holds. It is left out while zswap is empty.
+
+**CPU** is how busy all cores are together, from `/proc/stat`, as a figure and a graph of the last 5 minutes. Here 100% is the whole machine, while the table's CPU column counts each core as 100%. The status line says so. Time waiting for I/O counts as idle.
 
 If the kernel lacks `GPUActive`, use the sum of attributed GPU memory and label the segment "GPU (estimated)".
 
@@ -89,6 +97,7 @@ If the kernel lacks `GPUActive`, use the sum of attributed GPU memory and label 
 - Columns are sortable, and sorting applies among siblings. The order must not change while the pointer is over a row, unless the user changes the sort or rollup.
 - The filter matches name, command line and PID. It keeps ancestors of matches visible, dimmed.
 - Names use the executable, with a role where one is known, such as `--type=gpu-process` → "gpu". Nix wrapper names (`.foo-wrapped`) and `/nix/store/HASH-` prefixes are stripped.
+- Programs with a desktop entry show its icon, and so does the detail pane (see Icons). The others leave its place empty, so names stay aligned.
 - Values from an incomplete source carry a `~` (see Permissions).
 - Keyboard: up and down move between rows, and an open detail pane follows. Right expands a row or enters it, left collapses it or goes to its parent. `/` filters, `Enter` opens detail, `Esc` clears the filter while typing in it and otherwise closes detail.
 
@@ -181,6 +190,14 @@ This takes 0.6 ms for 1,400 sockets, needs no privileges, and works with any com
 
 Rejected signals: a controlling terminal, which apps started from a shell have too; GPU use, which some apps lack and many helpers have; and the compositor's window list, which has no portable interface and misses apps with no window open.
 
+### Icons
+
+A program is matched to a desktop entry by its executable's name, first in the Nix package it runs from and then in the `applications` folders of `XDG_DATA_HOME` and `XDG_DATA_DIRS`. The entry's ID counts most, then the ID's last part (`Evince` in `org.gnome.Evince`), its command, and its `StartupWMClass`. A command with arguments of its own is ignored, because it can be a shortcut to one page or game. If nothing matches and all entries of the program's Nix package share an icon, that is used: Google Chrome's entry starts a script, not `chrome`.
+
+The icon comes from the desktop's icon theme, as the settings portal names it at startup, then the themes it inherits from, then `hicolor`. PNG and SVG files are drawn at the window's exact pixel size, on a thread of their own. A program is looked up once, when it first has a row. Its icon is redrawn if the window's scale changes.
+
+Known limits: Flatpak apps, and programs run by an interpreter such as Python, show no icon. `ui` holds at most 256 images. Radial gradients in SVG files are drawn slightly differently from other apps.
+
 ### Zswap attribution
 
 The kernel reports compressed swap per cgroup, not per process. For each cgroup with processes in it:
@@ -236,6 +253,8 @@ In-memory ring buffers of 20-byte samples (CPU, RAM, GPU, zswap and swap, `u32` 
 - 10 minutes at the tick rate: 300 samples at 2 s
 - 6 hours of 1-minute averages, weighted by time, with the peaks of CPU and In RAM
 
+The machine's CPU is kept at the tick rate too. Its graph covers 5 minutes, which fits at every refresh setting.
+
 That is about 16 KB per series, or 5 MB for 300 series. A process also records a Total series from when it first has a child. Reconstructing it later would lose children that have exited. A process's history goes when it exits, unless the detail pane is open on it, since nothing else can show it.
 
 ## Technology
@@ -256,7 +275,8 @@ The main namespaces:
 - **`history`**: records each snapshot's forest, and returns the steps of a graph. Pure.
 - **`sampler`**: runs the collector on one background thread. It takes a `Plan` (interval, visible rows) and returns finished snapshots.
 - **`window`**: the `ui` views, and the choice of interval. `pane.blood` holds the detail pane.
-- **`settings`**: the settings file, and the desktop's theme.
+- **`icons`**: finds and draws programs' icons, on a second background thread. Uses Blood's `svg` and `image` packages.
+- **`settings`**: the settings file, and the desktop's theme and icon theme.
 - **`signal`**: sends Quit and Kill.
 
 Package with a Nix flake: dev shell, build and desktop entry.
@@ -303,6 +323,8 @@ Nearly all of it is kernel time. When free memory runs short, the kernel takes b
 At milestone 3, on about 270 processes and with little reclaim, over 2 minutes each: 0.86% with the pane open, 1.07% with it closed, 0.33% hidden. The pane costs less than the variation between runs. PSS was 43 MB.
 
 At milestone 4, with everything combined and on about 265 processes, over 2 minutes each: 1.00% with the pane open, 1.56% with it closed while the kernel was reclaiming 12,700 pages/s, 0.33% hidden. PSS was 54 MB after 7 minutes, and GPU 94 MiB.
+
+With icons and the machine's CPU graph, on about 340 processes: 1.17% focused over 2 minutes, 0.38% hidden over 3 minutes. PSS was 47 MB after 7 minutes, and GPU 74–94 MiB.
 
 At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s. The one-hour run has not been done.
 
