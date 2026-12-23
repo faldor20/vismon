@@ -1,31 +1,31 @@
-namespace memscope.window
+namespace vismon.window
 
 test "every setting reaches the window and comes back" {
-    let set = memscope.settings.Settings { group: .Parent, rollup: false, sort: .Gpu, descending: false, hidden: [.Swap], refresh: 10, theme: .Dark, compositor: "Xorg" }
+    let set = vismon.settings.Settings { group: .Parent, rollup: false, sort: .Gpu, descending: false, hidden: [.Swap], refresh: 10, theme: .Dark, compositor: "Xorg" }
     assert State.restore(set, false).settings() == set
 }
 
 test "the theme follows the desktop only when asked to" {
-    assert !State.restore(memscope.settings.Settings { theme: .System }, false).dark()
-    assert State.restore(memscope.settings.Settings { theme: .Dark }, false).dark()
-    assert !State.restore(memscope.settings.Settings { theme: .Light }, true).dark()
+    assert !State.restore(vismon.settings.Settings { theme: .System }, false).dark()
+    assert State.restore(vismon.settings.Settings { theme: .Dark }, false).dark()
+    assert !State.restore(vismon.settings.Settings { theme: .Light }, true).dark()
 }
 
-priv fn key(pid: u32) -> memscope.collector.Key { memscope.collector.Key { pid, start: pid.to_u64() } }
+priv fn key(pid: u32) -> vismon.collector.Key { vismon.collector.Key { pid, start: pid.to_u64() } }
 
 /// A terminal (10) with a shell (11) running a build (12) and an app (20), beside another app (30).
 priv fn desktop() -> State {
-    let processes: Vec<memscope.collector.Process> = []
+    let processes: Vec<vismon.collector.Process> = []
     for (pid, ppid, app) in [(10u32, 5u32, true), (11, 10, false), (12, 11, false), (20, 11, true), (30, 5, true), (5, 1, false)] {
-        processes.push(memscope.collector.Process {
+        processes.push(vismon.collector.Process {
             key: key(pid), ppid, name: "p$pid", command: "", unit: "", exe: "/$pid", app, own: true, threads: 1
             cpu: .None, ram: 1000 - pid.to_u64(), swap: 0, zswap: 0, gpu: .None, gpu_purgeable: 0, vram: 0, partial: false
         })
     }
     let s = State {}
-    s.receive(memscope.collector.Snapshot {
+    s.receive(vismon.collector.Snapshot {
         at: 0, uptime: 0, unit_cache: .None
-        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        system: vismon.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
         gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor: .Some(5), processes
     })
     move s

@@ -1,4 +1,4 @@
-namespace memscope.icons
+namespace vismon.icons
 
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?

@@ -1,6 +1,6 @@
 /// Ends processes. A pidfd names one process for good, so it is opened first and the start time
 /// checked after: from then on, a reused PID can't be hit.
-namespace memscope.signal
+namespace vismon.signal
 
 /// `Quit` asks, and lets the process clean up. `Kill` doesn't.
 @derive(Copy, Eq)
@@ -18,12 +18,12 @@ const SIGTERM: i32 = 15
 const ESRCH: i32 = 3
 
 /// Returns why the kernel refused, if it did. A process that has already gone counts as success.
-pub fn send(key: memscope.collector.Key, signal: Signal) -> Option<str> needs { Pidfd, std.sys.Fs } {
+pub fn send(key: vismon.collector.Key, signal: Signal) -> Option<str> needs { Pidfd, std.sys.Fs } {
     try {
         let fd = Pidfd.open(key.pid.to_i32(), 0)?
         defer Pidfd.close(fd)
         let text = std.sys.Fs.read_text("/proc/${key.pid}/stat") ?? ""
-        let st = memscope.procfs.stat(std.bytes.of_str(text)) ?? return .None
+        let st = vismon.procfs.stat(std.bytes.of_str(text)) ?? return .None
         if st.start != key.start { return .None }
         let _ = Pidfd.send(fd, if signal is .Quit { SIGTERM } else { SIGKILL }, 0, 0)?
         .None

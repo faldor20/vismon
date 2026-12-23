@@ -1,4 +1,4 @@
-namespace memscope.settings
+namespace vismon.settings
 
 test "settings survive a round trip" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
@@ -6,7 +6,7 @@ test "settings survive a round trip" {
         assert load() == Settings {}
         let s = Settings { group: .None, rollup: false, sort: .Swap, hidden: [.Gpu, .Cpu], refresh: 5, theme: .Light, compositor: "Xorg" }
         s.save()?
-        assert std.sys.Fs.exists("/cfg/memscope/config.json")?
+        assert std.sys.Fs.exists("/cfg/vismon/config.json")?
         assert load() == s
     }
 }
@@ -14,10 +14,10 @@ test "settings survive a round trip" {
 test "missing and unknown settings are fine, and a broken file gives the defaults" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
-        std.sys.Fs.make_dir_all("/cfg/memscope")?
-        std.sys.Fs.write("/cfg/memscope/config.json", std.bytes.of_str("{\"refresh\": 10, \"later\": 1}"))?
+        std.sys.Fs.make_dir_all("/cfg/vismon")?
+        std.sys.Fs.write("/cfg/vismon/config.json", std.bytes.of_str("{\"refresh\": 10, \"later\": 1}"))?
         assert load() == Settings { refresh: 10 }
-        std.sys.Fs.write("/cfg/memscope/config.json", std.bytes.of_str("{\"refresh\": "))?
+        std.sys.Fs.write("/cfg/vismon/config.json", std.bytes.of_str("{\"refresh\": "))?
         assert load() == Settings {}
     }
 }

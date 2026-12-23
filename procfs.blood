@@ -1,6 +1,6 @@
 /// Pure parsers for the kernel's text formats. Nothing here reads a file, so every parser is tested
 /// on captured text. All sizes come out in KiB.
-namespace memscope.procfs
+namespace vismon.procfs
 
 @derive(Eq, Show)
 pub struct Stat {

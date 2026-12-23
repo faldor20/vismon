@@ -1,5 +1,5 @@
 /// Numbers as the window writes them.
-namespace memscope.format
+namespace vismon.format
 
 const MIB: u64 = 1024
 const GIB: u64 = 1024 * 1024

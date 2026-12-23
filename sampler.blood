@@ -1,11 +1,11 @@
 /// Runs the collector on a background thread, so its kernel time never holds up the window.
-namespace memscope.sampler
+namespace vismon.sampler
 
 /// What the window asks of the thread. Sending one takes effect at once: if a sample is overdue
 /// under the new interval, it is taken immediately.
 pub struct Plan {
     pub interval: std.time.Duration = std.time.millis(2000)
-    pub focus: memscope.collector.Focus = memscope.collector.Focus {}
+    pub focus: vismon.collector.Focus = vismon.collector.Focus {}
     /// The window to wake when a snapshot is ready, once there is one.
     pub window: u64 = 0
 }
@@ -25,8 +25,8 @@ const BUDGET: std.time.Duration = std.time.millis(5)
 const SECOND_AFTER: std.time.Duration = std.time.millis(500)
 
 /// Samples until `plans` closes, starting before the first one arrives.
-pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { Wake, std.sys.Fs, std.sys.Clock, memscope.display.Display } {
-    let collector = memscope.collector.Collector.open(compositor)
+pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: std.sync.Channel<vismon.collector.Snapshot>) needs { Wake, std.sys.Fs, std.sys.Clock, vismon.display.Display } {
+    let collector = vismon.collector.Collector.open(compositor)
     let plan = Plan {}
     let first = true
     loop {

@@ -1,6 +1,6 @@
-# memscope: a process monitor that accounts for all memory
+# vismon: a process monitor that accounts for all memory
 
-`memscope` is a working name.
+The name is short for viscera monitor, as in internal organs.
 
 ## Problem
 
@@ -161,7 +161,7 @@ Two buttons in the detail pane. The table has none, so a stray click can't end a
 
 ### Settings
 
-Stored in `$XDG_CONFIG_HOME/memscope/config.json`, since Blood's standard library reads JSON and not TOML: grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), sort column, visible columns, theme (system, light, dark), compositor override. The settings panel holds the interval, columns and theme. The compositor override, a process name for sessions where none is found, is only in the file.
+Stored in `$XDG_CONFIG_HOME/vismon/config.json`, since Blood's standard library reads JSON and not TOML: grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), sort column, visible columns, theme (system, light, dark), compositor override. The settings panel holds the interval, columns and theme. The compositor override, a process name for sessions where none is found, is only in the file.
 
 The system theme comes from the desktop portal, once at startup. `ui` reports no changes to it.
 
@@ -279,7 +279,7 @@ The main namespaces:
 - **`settings`**: the settings file, and the desktop's theme and icon theme.
 - **`signal`**: sends Quit and Kill.
 
-Package with a Nix flake: dev shell, build and desktop entry.
+Package with a Nix flake: dev shell, tests, and two builds with a desktop entry. `default` is for Nix. `portable` is a download for other distributions, with most libraries linked in. glibc, libwayland-client and libxcb stay dynamic because graphics drivers load into the same process and use the system's copies, which also rules out musl. It is linked against glibc 2.38, the oldest it runs on.
 
 ## Resource budget
 

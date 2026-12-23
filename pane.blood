@@ -1,26 +1,26 @@
 /// The pane under the table: what one process has used over time, and the facts about it.
-namespace memscope.window
+namespace vismon.window
 
 /// The process the pane is open on. It outlives the process, so an exit doesn't close the pane.
 struct Selected {
-    key: memscope.collector.Key
+    key: vismon.collector.Key
     /// Whether to count its descendants.
     total: bool
     /// As last seen alive.
-    process: memscope.collector.Process
+    process: vismon.collector.Process
     parent: str = ""
     origin: str = ""
     unit_cache: Option<u64> = .None
     exited: bool = false
 }
 
-fn Selected.refresh(mut d: Selected, snap: memscope.collector.Snapshot) {
+fn Selected.refresh(mut d: Selected, snap: vismon.collector.Snapshot) {
     let at = snap.find(d.key)
     d.exited = at.is_none()
     if at is .Some(i) {
         let p = snap.processes[i]
         d.process = p.clone()
-        d.origin = memscope.tree.origin(snap, i)
+        d.origin = vismon.tree.origin(snap, i)
         d.parent = ""
         for up in snap.processes { if up.key.pid == p.ppid { d.parent = "${up.name} (${p.ppid})" } }
         d.unit_cache = snap.unit_cache
@@ -37,9 +37,9 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
     let since = s.history.now().to_i64() - span.to_i64()
     let at = if s.cross is .Some(x) { std.num.min((span.to_f64() * x.to_f64()).to_i64(), span.to_i64()) } else { span.to_i64() }
     // With no pointer over a graph the readings are the latest, which for an exited process is its last.
-    let read: Option<memscope.history.Step> = .None
+    let read: Option<vismon.history.Step> = .None
     for x in steps { if s.cross.is_none() || (x.from.to_i64() < since + at && since + at <= x.to.to_i64()) { read = .Some(x) } }
-    let when = if s.cross is .Some(_) { "${memscope.format.duration((span.to_i64() - at).to_u64() / 1_000_000_000)} ago" } else { "" }
+    let when = if s.cross is .Some(_) { "${vismon.format.duration((span.to_i64() - at).to_u64() / 1_000_000_000)} ago" } else { "" }
 
     let rule = v.style(ui.Style { bg: .Some(i.t.border) })
     v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
@@ -60,29 +60,29 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
     v.row("graphs", ui.Box { gap: 2.0 * GAP }) { mut v =>
         v.col("memory", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
             v.row("read", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                let u = if read is .Some(x) { x.usage } else { memscope.tree.Usage {} }
+                let u = if read is .Some(x) { x.usage } else { vismon.tree.Usage {} }
                 let some = read.is_some()
-                v.text_box("in", "In RAM  ${if some { memscope.format.size(u.in_ram()) } else { "" }}", .Fixed(98.0), .Hug, st.plain)
-                reading("ram", "RAM", if some { memscope.format.size(u.ram) } else { "" }, i.ram, false, .Fixed(90.0), st, mut v)
-                reading("gpu", "GPU", if u.gpu is .Some(g) { memscope.format.size(g) } else { "" }, i.gpu, false, .Fixed(90.0), st, mut v)
-                if s.has_zswap() { reading("zswap", "Zswap", if some { memscope.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v) }
-                reading("swap", "Swap", if some { memscope.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(100.0), st, mut v)
+                v.text_box("in", "In RAM  ${if some { vismon.format.size(u.in_ram()) } else { "" }}", .Fixed(98.0), .Hug, st.plain)
+                reading("ram", "RAM", if some { vismon.format.size(u.ram) } else { "" }, i.ram, false, .Fixed(90.0), st, mut v)
+                reading("gpu", "GPU", if u.gpu is .Some(g) { vismon.format.size(g) } else { "" }, i.gpu, false, .Fixed(90.0), st, mut v)
+                if s.has_zswap() { reading("zswap", "Zswap", if some { vismon.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v) }
+                reading("swap", "Swap", if some { vismon.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(100.0), st, mut v)
             }
             let bands: Vec<Band> = [Band { color: i.swap, tops: move held }, Band { color: i.gpu, tops: move gpu }, Band { color: i.ram, tops: move ram }]
             if averaged { bands.insert(0, Band { color: i.peak, tops: move peak }) ?? () }
-            let g = Plot { axes: Axes { since, span, top, width: width - GUTTER, height: PLOT_H }, labels: (memscope.format.size(top.to_u64()), memscope.format.size((top / 2.0).to_u64())), peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.size(x.peak_in_ram)) } else { .Some("") } }
+            let g = Plot { axes: Axes { since, span, top, width: width - GUTTER, height: PLOT_H }, labels: (vismon.format.size(top.to_u64()), vismon.format.size((top / 2.0).to_u64())), peak: if !averaged { .None } else if read is .Some(x) { .Some(vismon.format.size(x.peak_in_ram)) } else { .Some("") } }
             plot(g, steps, bands, .Some(Band { color: i.swap, tops: move swap }), s, st, mut v)
         }
         v.col("cpu", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
             v.row("read", ui.Box { gap: 14.0, align: .Center }) { mut v =>
-                let now = if read is .Some(x) && x.usage.cpu is .Some(c) { memscope.format.percent(c) } else { "" }
+                let now = if read is .Some(x) && x.usage.cpu is .Some(c) { vismon.format.percent(c) } else { "" }
                 v.text("cpu", "CPU  $now", st.plain)
                 v.spacer("gap", .Fill, .Hug)
                 v.text("when", when, st.muted)
             }
             let bands: Vec<Band> = [Band { color: i.cpu, tops: move cpu }]
             if averaged { bands.insert(0, Band { color: i.peak, tops: move peak_cpu }) ?? () }
-            let g = Plot { axes: Axes { since, span, top: cpu_top, width: width - GUTTER, height: PLOT_H }, labels: (memscope.format.percent(cpu_top), memscope.format.percent(cpu_top / 2.0)), peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.percent(x.peak_cpu)) } else { .Some("") } }
+            let g = Plot { axes: Axes { since, span, top: cpu_top, width: width - GUTTER, height: PLOT_H }, labels: (vismon.format.percent(cpu_top), vismon.format.percent(cpu_top / 2.0)), peak: if !averaged { .None } else if read is .Some(x) { .Some(vismon.format.percent(x.peak_cpu)) } else { .Some("") } }
             plot(g, steps, bands, .None, s, st, mut v)
         }
     }
@@ -163,15 +163,15 @@ priv fn reading(key: str, name: str, value: str, color: ui.Color, line: bool, w:
 
 priv fn facts(d: Selected, uptime: u64) -> str {
     let p = d.process
-    let out: Vec<str> = ["started ${memscope.format.duration(d.key.age(uptime))} ago"]
+    let out: Vec<str> = ["started ${vismon.format.duration(d.key.age(uptime))} ago"]
     if !d.origin.is_empty() { out.push("from ${d.origin}") }
     if !d.parent.is_empty() { out.push("parent ${d.parent}") }
     out.push(if p.threads == 1 { "1 thread" } else { "${p.threads} threads" })
-    if p.gpu_purgeable > 0 { out.push("${memscope.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
-    if p.vram > 0 { out.push("${memscope.format.size(p.vram)} on the graphics card") }
+    if p.gpu_purgeable > 0 { out.push("${vismon.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
+    if p.vram > 0 { out.push("${vismon.format.size(p.vram)} on the graphics card") }
     // Last, as a unit's name can be too long to fit.
     if !p.unit.is_empty() {
-        out.push(if d.unit_cache is .Some(size) { "${memscope.format.size(size)} of reclaimable file cache in ${p.unit}" } else { "in ${p.unit}" })
+        out.push(if d.unit_cache is .Some(size) { "${vismon.format.size(size)} of reclaimable file cache in ${p.unit}" } else { "in ${p.unit}" })
     }
     std.text.join(out, "   ")
 }
@@ -189,7 +189,7 @@ priv struct Plot { axes: Axes, labels: (str, str), peak: Option<str> }
 /// Draws `bands` from the baseline up, each over the one before it, so a stack is given as running
 /// totals with the tallest first. Values are drawn as steps, not joined by slopes, so a graph shows
 /// how often it was really sampled.
-priv fn plot(g: Plot, steps: Vec<memscope.history.Step>, bands: Vec<Band>, line: Option<Band>, s: State, st: Styles, mut v: ui.View<Msg>) {
+priv fn plot(g: Plot, steps: Vec<vismon.history.Step>, bands: Vec<Band>, line: Option<Band>, s: State, st: Styles, mut v: ui.View<Msg>) {
     let i = st.ink
     let clip = v.style(ui.Style { clip_children: true })
     v.row("plot", ui.Box { h: .Fixed(PLOT_H + 1.0) }) { mut v =>
@@ -222,7 +222,7 @@ priv fn plot(g: Plot, steps: Vec<memscope.history.Step>, bands: Vec<Band>, line:
     }
     v.row("times", ui.Box { align: .Center }) { mut v =>
         v.spacer("gutter", .Fixed(GUTTER), .Hug)
-        v.text_box("from", "${memscope.format.duration(g.axes.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
+        v.text_box("from", "${vismon.format.duration(g.axes.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
         v.spacer("before", .Fill, .Hug)
         if g.peak is .Some(x) { reading("peak", "Peak", x, i.peak, false, .Fixed(100.0), st, mut v) }
         v.spacer("gap", .Fill, .Hug)
@@ -244,7 +244,7 @@ priv fn trace(across: Vec<ui.Rect>, thick: f32, color: ui.Color, mut v: ui.View<
 
 /// The steps as boxes, `h` measured up from the baseline, with neighbours of the same height joined:
 /// most memory use is flat.
-fn runs(a: Axes, steps: Vec<memscope.history.Step>, tops: Vec<f64>) -> Vec<ui.Rect> {
+fn runs(a: Axes, steps: Vec<vismon.history.Step>, tops: Vec<f64>) -> Vec<ui.Rect> {
     let out: Vec<ui.Rect> = []
     let scale = a.width.to_f64() / a.span.to_f64()
     let ended: u64 = 0

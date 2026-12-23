@@ -1,23 +1,23 @@
 /// The window: a bar for the whole machine's memory, a tree of processes, and a pane on one of them.
-namespace memscope.window
+namespace vismon.window
 
 @derive(Copy, Eq) pub enum Win { Main }
 
 pub enum Msg {
-    Sort { by: memscope.tree.Column }
-    Toggle { key: memscope.collector.Key }
+    Sort { by: vismon.tree.Column }
+    Toggle { key: vismon.collector.Key }
     Filter { text: str }
     Rollup
-    Group { by: memscope.tree.Group }
+    Group { by: vismon.tree.Group }
     /// Opens or closes the settings panel.
     Settings
     Refresh { seconds: u64 }
-    Theme { to: memscope.settings.Theme }
-    Column { by: memscope.tree.Column }
+    Theme { to: vismon.settings.Theme }
+    Column { by: vismon.tree.Column }
     /// Opens the pane on a process, counting its descendants when `total` is set.
-    Select { key: memscope.collector.Key, total: bool }
+    Select { key: vismon.collector.Key, total: bool }
     Close
-    Show { range: memscope.history.Range }
+    Show { range: vismon.history.Range }
     Scale { whole_ram: bool }
     /// Where the pointer is over the graphs, as a fraction of their width.
     Cross { at: Option<f32> }
@@ -32,7 +32,7 @@ pub enum Msg {
     FocusFilter
     LeaveFilter { clear: bool }
     /// Asks before sending the signal where that is needed.
-    End { key: memscope.collector.Key, with: memscope.signal.Signal }
+    End { key: vismon.collector.Key, with: vismon.signal.Signal }
     Confirm
     Cancel
     /// For controls that exist only to be hovered.
@@ -40,31 +40,31 @@ pub enum Msg {
 }
 
 /// The row that keys act on. `is_self` picks a parent's self row, where it has one.
-@derive(Copy, Eq) priv struct Cursor { key: memscope.collector.Key, is_self: bool }
+@derive(Copy, Eq) priv struct Cursor { key: vismon.collector.Key, is_self: bool }
 
 /// A signal and the process it was asked for.
-@derive(Copy) struct Ending { key: memscope.collector.Key, with: memscope.signal.Signal }
+@derive(Copy) struct Ending { key: vismon.collector.Key, with: vismon.signal.Signal }
 
 pub struct State {
-    snap: Option<memscope.collector.Snapshot> = .None
-    choice: memscope.tree.Choice = memscope.tree.Choice {}
-    order: memscope.tree.Order = memscope.tree.Order.new()
-    forest: memscope.tree.Forest = memscope.tree.Forest.new()
-    rows: Vec<memscope.tree.Row> = []
-    hidden: Vec<memscope.tree.Column> = []
+    snap: Option<vismon.collector.Snapshot> = .None
+    choice: vismon.tree.Choice = vismon.tree.Choice {}
+    order: vismon.tree.Order = vismon.tree.Order.new()
+    forest: vismon.tree.Forest = vismon.tree.Forest.new()
+    rows: Vec<vismon.tree.Row> = []
+    hidden: Vec<vismon.tree.Column> = []
     refresh: u64 = 2
-    theme: memscope.settings.Theme = .System
+    theme: vismon.settings.Theme = .System
     compositor: str = ""
     /// What the desktop asked for at startup.
     desktop_dark: bool = true
     configuring: bool = false
     /// Why the last change to the settings wasn't saved.
     unsaved: str = ""
-    history: memscope.history.History = memscope.history.History.new()
+    history: vismon.history.History = vismon.history.History.new()
     /// Uploaded icons, by the program file they are for.
     icons: Map<str, ui.ImageId> = Map.new()
     selected: Option<Selected> = .None
-    range: memscope.history.Range = .TenMinutes
+    range: vismon.history.Range = .TenMinutes
     /// Whether the memory graph's full height is all the machine's RAM.
     whole_ram: bool = false
     cross: Option<f32> = .None
@@ -86,17 +86,17 @@ pub struct State {
 }
 
 /// Everything here is shown by the settings panel or the toolbar, and kept for the next run.
-pub fn State.settings(s: State) -> memscope.settings.Settings {
+pub fn State.settings(s: State) -> vismon.settings.Settings {
     let c = s.choice
-    memscope.settings.Settings {
+    vismon.settings.Settings {
         group: c.group, rollup: c.rollup, sort: c.sort, descending: c.descending
         hidden: s.hidden.clone(), refresh: s.refresh, theme: s.theme, compositor: s.compositor.clone()
     }
 }
 
-pub fn State.restore(set: memscope.settings.Settings, desktop_dark: bool) -> State {
+pub fn State.restore(set: vismon.settings.Settings, desktop_dark: bool) -> State {
     State {
-        choice: memscope.tree.Choice { group: set.group, rollup: set.rollup, sort: set.sort, descending: set.descending }
+        choice: vismon.tree.Choice { group: set.group, rollup: set.rollup, sort: set.sort, descending: set.descending }
         hidden: set.hidden.clone(), refresh: std.num.max(set.refresh, 1), theme: set.theme, compositor: set.compositor.clone()
         desktop_dark
     }
@@ -108,15 +108,15 @@ const UNFOCUSED: std.time.Duration = std.time.millis(5000)
 const HIDDEN: std.time.Duration = std.time.millis(10_000)
 
 /// Opens the window and runs until it closes.
-pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, memscope.sampler.Wake, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, memscope.display.Display } {
-    let plans: std.sync.Channel<memscope.sampler.Plan> = std.sync.Channel.unbounded()
-    let snapshots: std.sync.Channel<memscope.collector.Snapshot> = std.sync.Channel.unbounded()
-    let requests: std.sync.Channel<memscope.icons.Request> = std.sync.Channel.unbounded()
-    let icons: std.sync.Channel<memscope.icons.Icon> = std.sync.Channel.unbounded()
+pub fn run(set: vismon.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, vismon.sampler.Wake, vismon.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, vismon.display.Display } {
+    let plans: std.sync.Channel<vismon.sampler.Plan> = std.sync.Channel.unbounded()
+    let snapshots: std.sync.Channel<vismon.collector.Snapshot> = std.sync.Channel.unbounded()
+    let requests: std.sync.Channel<vismon.icons.Request> = std.sync.Channel.unbounded()
+    let icons: std.sync.Channel<vismon.icons.Icon> = std.sync.Channel.unbounded()
     scope {
-        let sampler = fork { memscope.sampler.run(compositor, plans, snapshots) }
-        let desktop = memscope.icons.desktop()
-        let artist = fork { memscope.icons.run(desktop, requests, icons) }
+        let sampler = fork { vismon.sampler.run(compositor, plans, snapshots) }
+        let desktop = vismon.icons.desktop()
+        let artist = fork { vismon.icons.run(desktop, requests, icons) }
         // A thread that forks counts as busy until it next joins, and while any does, the task pool
         // rereads the cgroup limits four times a second. Joining here stops that.
         std.tasks.Task.join_ok(fork { () })
@@ -132,12 +132,12 @@ pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.
     std.sync.Channel.release(move icons)
 }
 
-priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>, requests: std.sync.Channel<memscope.icons.Request>, icons: std.sync.Channel<memscope.icons.Icon>) needs { ui.WindowHost, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn interact(set: vismon.settings.Settings, plans: std.sync.Channel<vismon.sampler.Plan>, snapshots: std.sync.Channel<vismon.collector.Snapshot>, requests: std.sync.Channel<vismon.icons.Request>, icons: std.sync.Channel<vismon.icons.Icon>) needs { ui.WindowHost, vismon.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    let s = State.restore(set, memscope.settings.prefers_dark())
+    let s = State.restore(set, vismon.settings.prefers_dark())
     let saved = s.settings()
-    let asked = memscope.sampler.Plan {}
+    let asked = vismon.sampler.Plan {}
     let sought = Sought {}
     while r.next(mut s, shell, draw, on) {
         while move snapshots.try_recv() is .Ok(snap) {
@@ -155,7 +155,7 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
                 sought = Sought { side }
             }
             let programs = s.unsought(mut sought)
-            if !programs.is_empty() { let _ = requests.try_send(memscope.icons.Request { window, side, programs: move programs }) }
+            if !programs.is_empty() { let _ = requests.try_send(vismon.icons.Request { window, side, programs: move programs }) }
         }
         while move icons.try_recv() is .Ok(icon) {
             // One made before the window moved to a screen of another scale.
@@ -169,10 +169,10 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
             s.unsaved = try { saved.save()?; "" } catch { std.sys.IoError { kind, .. } => "These can't be saved: $kind" }
         }
         let interval = pace(mut r, std.time.millis(1000 * s.refresh.to_i64()))
-        let visible: Vec<memscope.collector.Key> = [row.key for row in s.rows]
-        let selected: Option<memscope.collector.Key> = if s.selected is .Some(d) && !d.exited { .Some(d.key) } else { .None }
+        let visible: Vec<vismon.collector.Key> = [row.key for row in s.rows]
+        let selected: Option<vismon.collector.Key> = if s.selected is .Some(d) && !d.exited { .Some(d.key) } else { .None }
         if interval != asked.interval || window != asked.window || selected != asked.focus.selected || visible != asked.focus.visible {
-            asked = memscope.sampler.Plan { interval, window, focus: memscope.collector.Focus { selected, visible } }
+            asked = vismon.sampler.Plan { interval, window, focus: vismon.collector.Focus { selected, visible } }
             let _ = plans.try_send(asked.clone())
         }
     }
@@ -182,14 +182,14 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
 struct Sought { side: u32 = 0, exes: Set<str> = Set.new() }
 
 /// Programs in the table whose icons haven't been asked for yet, which from now on they have.
-fn State.unsought(s: State, mut sought: Sought) -> Vec<memscope.icons.Program> {
-    let out: Vec<memscope.icons.Program> = []
+fn State.unsought(s: State, mut sought: Sought) -> Vec<vismon.icons.Program> {
+    let out: Vec<vismon.icons.Program> = []
     let snap = s.snap ?? return move out
     for row in s.rows {
         let p = snap.processes[row.process]
         if p.exe.is_empty() || sought.exes.contains(p.exe) { continue }
         sought.exes.insert(p.exe.clone())
-        out.push(memscope.icons.Program { exe: p.exe.clone() })
+        out.push(vismon.icons.Program { exe: p.exe.clone() })
     }
     move out
 }
@@ -226,8 +226,8 @@ priv fn track(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool {
 }
 
 /// Sends the signal, and returns why the kernel refused.
-priv fn State.end(s: State, e: Ending) -> str needs { memscope.signal.Pidfd, std.sys.Fs } {
-    for key in s.victims(e) { if memscope.signal.send(key, e.with) is .Some(why) { return why } }
+priv fn State.end(s: State, e: Ending) -> str needs { vismon.signal.Pidfd, std.sys.Fs } {
+    for key in s.victims(e) { if vismon.signal.send(key, e.with) is .Some(why) { return why } }
     ""
 }
 
@@ -240,11 +240,11 @@ priv fn pace(mut r: ui.app.Runner<Win, Msg>, focused: std.time.Duration) -> std.
     if r.window(.Main) is .Some(info) && !info.focused && focused.ns < UNFOCUSED.ns { UNFOCUSED } else { focused }
 }
 
-pub fn State.receive(mut s: State, move snap: memscope.collector.Snapshot) {
-    s.forest = memscope.tree.Forest.of(snap, s.choice.group)
-    let keep: Option<memscope.collector.Key> = if s.selected is .Some(d) { .Some(d.key) } else { .None }
+pub fn State.receive(mut s: State, move snap: vismon.collector.Snapshot) {
+    s.forest = vismon.tree.Forest.of(snap, s.choice.group)
+    let keep: Option<vismon.collector.Key> = if s.selected is .Some(d) { .Some(d.key) } else { .None }
     // The pane has totals in the flat list too.
-    if s.choice.group is .None { s.history.record(snap, memscope.tree.Forest.of(snap, .App), keep) } else { s.history.record(snap, s.forest, keep) }
+    if s.choice.group is .None { s.history.record(snap, vismon.tree.Forest.of(snap, .App), keep) } else { s.history.record(snap, s.forest, keep) }
     if s.choice.sort is .Zswap && !snap.system.has_zswap { s.choice.sort = .InRam }
     if move s.selected.take() is .Some(d) { d.refresh(snap); s.selected = .Some(move d) }
     s.snap = .Some(move snap)
@@ -254,7 +254,7 @@ pub fn State.receive(mut s: State, move snap: memscope.collector.Snapshot) {
 fn State.has_zswap(s: State) -> bool { if s.snap is .Some(snap) { snap.system.has_zswap } else { false } }
 
 /// Whether the table has a column. Zswap's is only there on machines that use it.
-fn State.shows(s: State, by: memscope.tree.Column) -> bool { !s.hidden.contains(by) && (!(by is .Zswap) || s.has_zswap()) }
+fn State.shows(s: State, by: vismon.tree.Column) -> bool { !s.hidden.contains(by) && (!(by is .Zswap) || s.has_zswap()) }
 
 priv fn State.arrange(mut s: State, hold: bool) {
     if s.snap is .Some(snap) { s.rows = s.forest.rows(snap.processes, s.choice, mut s.order, hold) }
@@ -283,11 +283,11 @@ priv fn State.go(mut s: State, row: u64) {
 }
 
 /// Whether a row's figures include its descendants.
-priv fn State.counts_all(s: State, row: memscope.tree.Row) -> bool { s.choice.rollup && !row.is_self && !(s.choice.group is .None) }
+priv fn State.counts_all(s: State, row: vismon.tree.Row) -> bool { s.choice.rollup && !row.is_self && !(s.choice.group is .None) }
 
 /// What a signal goes to, parents first so that none can restart a child. Empty once the process has
 /// exited.
-pub fn State.victims(s: State, e: Ending) -> Vec<memscope.collector.Key> {
+pub fn State.victims(s: State, e: Ending) -> Vec<vismon.collector.Key> {
     if s.snap is .Some(snap) && snap.find(e.key) is .Some(i) {
         if e.with is .Quit { return [e.key] }
         return [snap.processes[n].key for n in s.forest.members(i)]
@@ -295,8 +295,8 @@ pub fn State.victims(s: State, e: Ending) -> Vec<memscope.collector.Key> {
     []
 }
 
-fn State.holds_session(s: State, key: memscope.collector.Key) -> bool {
-    if s.snap is .Some(snap) && snap.find(key) is .Some(i) { memscope.tree.holds_session(snap, i) } else { false }
+fn State.holds_session(s: State, key: vismon.collector.Key) -> bool {
+    if s.snap is .Some(snap) && snap.find(key) is .Some(i) { vismon.tree.holds_session(snap, i) } else { false }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -313,7 +313,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Rollup => { s.choice.rollup = !s.choice.rollup; hold = false }
         .Group { by } => {
             s.choice.group = by
-            if s.snap is .Some(snap) { s.forest = memscope.tree.Forest.of(snap, by) }
+            if s.snap is .Some(snap) { s.forest = vismon.tree.Forest.of(snap, by) }
             hold = false
         }
         .Settings => { s.configuring = !s.configuring; return () }
@@ -378,7 +378,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.arrange(hold)
 }
 
-priv fn State.select(mut s: State, key: memscope.collector.Key, total: bool) {
+priv fn State.select(mut s: State, key: vismon.collector.Key, total: bool) {
     s.cursor = .Some(Cursor { key, is_self: !total })
     if move s.selected.take() is .Some(old) && old.key == key {
         s.selected = .Some(Selected { total, ..move old })
@@ -395,7 +395,7 @@ priv fn State.select(mut s: State, key: memscope.collector.Key, total: bool) {
 }
 
 pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window_with(.Main, "memscope", ui.app.WindowSpec { theme: kit(s.dark()), ..ui.app.WindowSpec.standard(1100.0, 700.0) })
+    sh.window_with(.Main, "vismon", ui.app.WindowSpec { theme: kit(s.dark()), ..ui.app.WindowSpec.standard(1100.0, 700.0) })
 }
 
 priv fn kit(dark: bool) -> ui.tokens.Theme { if dark { .Dark } else { .Light } }
@@ -412,7 +412,7 @@ const ICON: f32 = 16.0
 const LOAD_W: f32 = BAR_W + 8.0
 const LOAD_H: f32 = 72.0
 
-priv struct Column { by: memscope.tree.Column, title: str }
+priv struct Column { by: vismon.tree.Column, title: str }
 
 priv const COLUMNS: [Column; 6] = [
     Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
@@ -503,30 +503,30 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
     }
 }
 
-const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are incomplete. memscope is running inside a sandbox, such as an AppImage's: start it from a normal terminal instead."
+const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are incomplete. vismon is running inside a sandbox, such as an AppImage's: start it from a normal terminal instead."
 
 priv struct Segment { name: str, about: str, size: u64, color: ui.Color }
 
 /// The machine's RAM, swap and CPU. Returns an explanation of whichever part is under the pointer.
-priv fn machine(snap: memscope.collector.Snapshot, load: Vec<memscope.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) -> str {
+priv fn machine(snap: vismon.collector.Snapshot, load: Vec<vismon.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) -> str {
     let hint = ""
     v.row("machine", ui.Box { gap: 2.0 * GAP }) { mut v =>
         let width = v.width() - 2.0 * PAD - 2.0 * GAP - LOAD_W
         v.col("memory", ui.Box { w: .Fixed(width), gap: GAP }) { mut v => hint = memory(snap, width, st, mut v) }
         if v.hover_within(v.scope_id().child("cpu")) {
-            hint = "CPU use over the last 5 minutes, ${memscope.format.percent(largest([x.peak_cpu for x in load]))} at most. 100% is all ${snap.system.cores} cores, where the table's CPU column counts each core as 100%."
+            hint = "CPU use over the last 5 minutes, ${vismon.format.percent(largest([x.peak_cpu for x in load]))} at most. 100% is all ${snap.system.cores} cores, where the table's CPU column counts each core as 100%."
         }
         v.col("cpu", ui.Box { w: .Fixed(LOAD_W), gap: GAP }) { mut v => cores(snap.system.cpu, load, now, st, mut v) }
     }
     move hint
 }
 
-priv fn cores(cpu: Option<f64>, load: Vec<memscope.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) {
+priv fn cores(cpu: Option<f64>, load: Vec<vismon.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) {
     v.on_click(.Nothing)
-    v.text("now", "CPU  ${if cpu is .Some(x) { memscope.format.percent(x) } else { "" }}", st.strong)
+    v.text("now", "CPU  ${if cpu is .Some(x) { vismon.format.percent(x) } else { "" }}", st.strong)
     let back = v.style(ui.Style { bg: .Some(st.ink.track), radius: 4.0, clip_children: true })
     v.row("load", ui.Box { h: .Fixed(LOAD_H), style: back }) { mut v =>
-        let span = memscope.history.LOAD_SPAN
+        let span = vismon.history.LOAD_SPAN
         let axes = Axes { since: now.to_i64() - span.to_i64(), span, top: 100.0, width: LOAD_W, height: LOAD_H }
         for r in runs(axes, load, [x.peak_cpu for x in load]) {
             if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, LOAD_H - r.h, r.w + 0.7, r.h), fill: st.ink.cpu }) }
@@ -534,7 +534,7 @@ priv fn cores(cpu: Option<f64>, load: Vec<memscope.history.Step>, now: u64, st: 
     }
 }
 
-priv fn memory(snap: memscope.collector.Snapshot, width: f32, st: Styles, mut v: ui.View<Msg>) -> str {
+priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: ui.View<Msg>) -> str {
     let m = snap.system
     let used = m.swap_total - m.swap_free
     let i = st.ink
@@ -542,14 +542,14 @@ priv fn memory(snap: memscope.collector.Snapshot, width: f32, st: Styles, mut v:
         Segment { name: "Apps", about: "Memory programs allocated. The RAM column adds up to more, because it also counts the program files they have open.", size: m.apps, color: i.ram }
         Segment { name: if m.gpu_estimated { "GPU (estimated)" } else { "GPU" }, about: "Graphics buffers held in RAM.", size: m.gpu, color: i.gpu }
         Segment { name: "Kernel", about: "The kernel's own data: slab caches, page tables and stacks.", size: m.kernel, color: i.kernel }
-        Segment { name: "Zswap", about: "RAM used to hold ${memscope.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
+        Segment { name: "Zswap", about: "RAM used to hold ${vismon.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
         Segment { name: "Other", about: "RAM the kernel doesn't account for in any other group.", size: m.other, color: i.other }
         Segment { name: "Cache", about: "Copies of files. Given up as soon as programs need the space.", size: m.cache, color: i.cache }
         Segment { name: "Free", about: "RAM nothing is using.", size: m.free, color: i.track }
     ]
     v.row("ram", ui.Box { align: .Center }) { mut v =>
-        v.text_box("used", "RAM  ${memscope.format.gib(m.total - m.available)} / ${memscope.format.gib(m.total)} GB", .Fill, .Hug, st.strong)
-        v.text("free", "${memscope.format.gib(m.available)} GB available", st.muted)
+        v.text_box("used", "RAM  ${vismon.format.gib(m.total - m.available)} / ${vismon.format.gib(m.total)} GB", .Fill, .Hug, st.strong)
+        v.text("free", "${vismon.format.gib(m.available)} GB available", st.muted)
     }
     let clip = v.style(ui.Style { bg: .Some(i.track), radius: 4.0, clip_children: true })
     v.row("bar", ui.Box { h: .Fixed(16.0), style: clip }) { mut v =>
@@ -568,23 +568,23 @@ priv fn memory(snap: memscope.collector.Snapshot, width: f32, st: Styles, mut v:
             if n == 3 && !m.has_zswap { continue }
             if v.is_hovered(v.scope_id().index(n)) {
                 hint = g.about.clone()
-                if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${memscope.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }
-                if n == 3 && m.zswap > snap.zswap_attributed { hint.push(" ${memscope.format.size(m.zswap - snap.zswap_attributed)} of it can't be traced to a process.") }
+                if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${vismon.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }
+                if n == 3 && m.zswap > snap.zswap_attributed { hint.push(" ${vismon.format.size(m.zswap - snap.zswap_attributed)} of it can't be traced to a process.") }
             }
             v.row_ix(n, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 v.on_click(.Nothing)
                 swatch(g.color, mut v)
-                v.text("name", "${g.name}  ${memscope.format.size(g.size)}", st.muted)
+                v.text("name", "${g.name}  ${vismon.format.size(g.size)}", st.muted)
             }
         }
     }
     if v.hover_within(v.scope_id().child("swap")) {
-        hint = "${memscope.format.size(used)} of ${memscope.format.size(m.swap_total)} swap space used."
-        if m.has_zswap { hint.push(" ${memscope.format.size(m.swap_compressed)} of it is compressed into ${memscope.format.size(m.zswap)} of RAM, shown as Zswap.") }
+        hint = "${vismon.format.size(used)} of ${vismon.format.size(m.swap_total)} swap space used."
+        if m.has_zswap { hint.push(" ${vismon.format.size(m.swap_compressed)} of it is compressed into ${vismon.format.size(m.zswap)} of RAM, shown as Zswap.") }
     }
     v.row("swap", ui.Box { w: .Hug, gap: 18.0, align: .Center }) { mut v =>
         v.on_click(.Nothing)
-        v.text("used", "Swap  ${memscope.format.size(used)}, ${memscope.format.size(m.swap_on_disk)} on disk", st.muted)
+        v.text("used", "Swap  ${vismon.format.size(used)}, ${vismon.format.size(m.swap_on_disk)} on disk", st.muted)
         if m.compression() is .Some(x) { v.text("ratio", "Compression  ${std.text.fmt_f64_fixed(x, 1)}:1", st.muted) }
         let track = v.style(ui.Style { bg: .Some(i.track), radius: 3.0, clip_children: true })
         v.row("swapbar", ui.Box { w: .Fixed(120.0), h: .Fixed(8.0), style: track }) { mut v =>
@@ -616,7 +616,7 @@ priv fn toolbar(s: State, st: Styles, mut v: ui.View<Msg>) {
         check("Roll up children", s.choice.rollup, .Rollup, st, mut v)
         v.spacer("gap", .Fill, .Hug)
         v.text("by", "Group by", st.muted)
-        let groups: [memscope.tree.Group; 3] = [.App, .Parent, .None]
+        let groups: [vismon.tree.Group; 3] = [.App, .Parent, .None]
         ui.kit.segments(mut v, "group", ["App", "Parent", "None"], place(groups, s.choice.group), 200.0, kit(s.dark())) { i => .Group { by: groups[i] } }
         let quiet = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.zero() })
         v.button_box("settings", "Settings", .Hug, .Hug, quiet, .Settings)
@@ -646,7 +646,7 @@ priv fn settings(s: State, st: Styles, mut v: ui.View<Msg>) {
     let theme = kit(s.dark())
     v.text("title", "Settings", st.strong)
     v.text("theme", "Theme", st.muted)
-    let themes: [memscope.settings.Theme; 3] = [.System, .Light, .Dark]
+    let themes: [vismon.settings.Theme; 3] = [.System, .Light, .Dark]
     ui.kit.segments(mut v, "themes", ["System", "Light", "Dark"], place(themes, s.theme), 306.0, theme) { i => .Theme { to: themes[i] } }
     v.text("refresh", "Refresh, while the window is focused", st.muted)
     let rates = [1u64, 2, 5, 10]
@@ -680,7 +680,7 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) {
 }
 
 /// Draws the rows, and returns which one the pointer is over.
-priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<u64> {
+priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<u64> {
     let t = st.ink.t
     let line = v.style(ui.Style { hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     let chosen = v.style(ui.Style { bg: .Some(st.ink.track), hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
@@ -708,15 +708,15 @@ priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui
                     let quiet = row.dimmed || row.is_self
                     if row.is_self { v.text("text", "self", faint) } else { v.text("text", snap.processes[row.process].name, if quiet { faint } else { st.plain }) }
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
-                    if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${memscope.format.size(size)}", faint) }
+                    if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${vismon.format.size(size)}", faint) }
                 }
                 let cells = [
-                    if u.cpu is .Some(x) { memscope.format.percent(x) } else { "" }
-                    memscope.format.estimate(u.in_ram(), u.partial)
-                    memscope.format.estimate(u.ram, u.partial)
-                    if u.gpu is .Some(x) { memscope.format.size(x) } else { "" }
-                    memscope.format.estimate(u.zswap, true)
-                    memscope.format.estimate(u.swap, u.partial)
+                    if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
+                    vismon.format.estimate(u.in_ram(), u.partial)
+                    vismon.format.estimate(u.ram, u.partial)
+                    if u.gpu is .Some(x) { vismon.format.size(x) } else { "" }
+                    vismon.format.estimate(u.zswap, true)
+                    vismon.format.estimate(u.swap, u.partial)
                 ]
                 for n in 0..cells.len() { if !s.shows(COLUMNS[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(NUM_W) }) { mut v => v.text_box("n", cells[n], .Fill, .Hug, num) } }
                 v.row("share", ui.Box { w: .Fixed(BAR_W), h: .Fixed(8.0), style: track }) { mut v => share(u, snap.system.total, st.ink, mut v) }
@@ -733,7 +733,7 @@ fn icon(s: State, exe: str, mut v: ui.View<Msg>) {
 
 /// RAM, GPU and zswap, on a scale where the full width is all the machine's RAM. Then, striped, the
 /// further RAM its swap would need if it all came back.
-priv fn share(u: memscope.tree.Usage, total: u64, i: Ink, mut v: ui.View<Msg>) {
+priv fn share(u: vismon.tree.Usage, total: u64, i: Ink, mut v: ui.View<Msg>) {
     let scale = BAR_W / total.to_f32()
     let ram = u.ram.to_f32() * scale
     let gpu = (u.gpu ?? 0).to_f32() * scale
@@ -745,11 +745,11 @@ priv fn share(u: memscope.tree.Usage, total: u64, i: Ink, mut v: ui.View<Msg>) {
     if swap > 1.0 { stripes(ram + gpu + zswap + 2.0, swap, 8.0, i.swap, mut v) }
 }
 
-priv fn describe(row: memscope.tree.Row, snap: memscope.collector.Snapshot) -> str {
+priv fn describe(row: vismon.tree.Row, snap: vismon.collector.Snapshot) -> str {
     let p = snap.processes[row.process]
     let of = 100.0 * row.usage.in_ram().to_f64() / snap.system.total.to_f64()
     let note = if row.usage.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
-    let origin = memscope.tree.origin(snap, row.process)
+    let origin = vismon.tree.origin(snap, row.process)
     let from = if origin.is_empty() { "" } else { "   from $origin" }
-    "pid ${p.key.pid}   ${memscope.format.percent(of)} of RAM$note$from   ${p.command}"
+    "pid ${p.key.pid}   ${vismon.format.percent(of)} of RAM$note$from   ${p.command}"
 }

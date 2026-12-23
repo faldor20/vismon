@@ -1,7 +1,7 @@
 /// Finds connections to the display server, Wayland or X11, which is how an app is told from a
 /// command-line program. The kernel lists every Unix socket with its name and its peer; the display
 /// server's end of a connection carries the name it listens on, and the peer is the app's end.
-namespace memscope.display
+namespace vismon.display
 
 pub service Display default Display.Kernel {
     /// The inodes of the apps' ends, or none when the kernel won't list its sockets.

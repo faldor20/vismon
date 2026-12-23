@@ -1,6 +1,6 @@
 /// What each living process used over the last 6 hours. Every tick is kept for 10 minutes, then only
 /// a summary of each minute.
-namespace memscope.history
+namespace vismon.history
 
 @derive(Copy, Eq)
 pub enum Range { Minute, TenMinutes, SixHours }
@@ -12,7 +12,7 @@ pub fn Range.span(r: Range) -> u64 { match r { .Minute => 60 * SECOND, .TenMinut
 pub struct Step {
     pub from: u64
     pub to: u64
-    pub usage: memscope.tree.Usage
+    pub usage: vismon.tree.Usage
     /// The most seen at once during the step.
     pub peak_cpu: f64
     pub peak_in_ram: u64
@@ -50,7 +50,7 @@ priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32 }
 const NO_GPU: u32 = std.u32.MAX
 const NO_CPU: u32 = std.u32.MAX
 
-priv fn pack(u: memscope.tree.Usage) -> Sample {
+priv fn pack(u: vismon.tree.Usage) -> Sample {
     Sample {
         ram: narrow(u.ram), zswap: narrow(u.zswap), swap: narrow(u.swap)
         gpu: if u.gpu is .Some(x) { narrow(x) } else { NO_GPU }
@@ -63,8 +63,8 @@ priv fn unpack_cpu(packed: u32) -> Option<f64> { if packed == NO_CPU { .None } e
 
 priv fn narrow(kib: u64) -> u32 { std.num.min(kib, 4_294_967_294).to_u32() }
 
-priv fn unpack(s: Sample) -> memscope.tree.Usage {
-    memscope.tree.Usage {
+priv fn unpack(s: Sample) -> vismon.tree.Usage {
+    vismon.tree.Usage {
         ram: s.ram.to_u64(), zswap: s.zswap.to_u64(), swap: s.swap.to_u64()
         gpu: if s.gpu == NO_GPU { .None } else { .Some(s.gpu.to_u64()) }
         cpu: unpack_cpu(s.cpu)
@@ -94,7 +94,7 @@ priv fn Track.minute(t: Track, n: u64, total: bool) -> Option<Minute> {
 }
 
 pub struct History {
-    priv tracks: Map<memscope.collector.Key, Track> = Map.new()
+    priv tracks: Map<vismon.collector.Key, Track> = Map.new()
     /// When each tick and each minute ended.
     priv ticks: Ring<u64> = ring(0, TICKS)
     priv minutes: Ring<u64> = ring(0, MINUTES)
@@ -109,7 +109,7 @@ pub struct History {
 pub fn History.new() -> History { History {} }
 
 /// Adds a snapshot. Processes that have exited are forgotten, except `keep`.
-pub fn History.record(mut h: History, snap: memscope.collector.Snapshot, forest: memscope.tree.Forest, keep: Option<memscope.collector.Key>) {
+pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: vismon.tree.Forest, keep: Option<vismon.collector.Key>) {
     let tick = h.ticks.next
     if tick == 0 { h.began = snap.at }
     h.ticks.push(snap.at)
@@ -186,7 +186,7 @@ priv fn History.lasted(h: History, n: u64) -> u64 {
 }
 
 /// Whether `key` has had descendants, so that its total differs from its own use.
-pub fn History.has_total(h: History, key: memscope.collector.Key) -> bool {
+pub fn History.has_total(h: History, key: vismon.collector.Key) -> bool {
     if h.tracks.get_view(key) is .Some(t) { t.has_total() } else { false }
 }
 
@@ -194,7 +194,7 @@ pub fn History.has_total(h: History, key: memscope.collector.Key) -> bool {
 pub fn History.now(h: History) -> u64 { if h.ticks.next == 0 { 0 } else { h.ticks.at(h.ticks.next - 1) ?? 0 } }
 
 /// What `key` used over `range`, oldest first, with its descendants when `total` is set.
-pub fn History.steps(h: History, key: memscope.collector.Key, total: bool, range: Range) -> Vec<Step> {
+pub fn History.steps(h: History, key: vismon.collector.Key, total: bool, range: Range) -> Vec<Step> {
     let out: Vec<Step> = []
     let t = h.tracks.get_view(key) ?? return move out
     let since = h.now().saturating_sub(range.span())
@@ -228,7 +228,7 @@ pub fn History.load(h: History) -> Vec<Step> {
     for n in h.load.oldest()..h.load.next {
         let to = h.ticks.at(n) ?? continue
         let cpu = unpack_cpu(h.load.at(n) ?? continue) ?? continue
-        if to > since { out.push(Step { from: to - h.lasted(n), to, usage: memscope.tree.Usage { cpu: .Some(cpu) }, peak_cpu: cpu, peak_in_ram: 0 }) }
+        if to > since { out.push(Step { from: to - h.lasted(n), to, usage: vismon.tree.Usage { cpu: .Some(cpu) }, peak_cpu: cpu, peak_in_ram: 0 }) }
     }
     move out
 }

@@ -6,6 +6,7 @@
 *.exp
 *.o
 *.obj
-/memscope
+/vismon
 .direnv/
 result
+portable

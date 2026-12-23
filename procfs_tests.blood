@@ -1,4 +1,4 @@
-namespace memscope.procfs
+namespace vismon.procfs
 
 test "stat counts fields from the last parenthesis" {
     let s = stat(b"42 (a) b (c) S 7 42 42 0 -1 4194304 141 0 0 0 30 12 0 0 12 -8 5 0 18687505 10719232 704 184467") ?? return ()

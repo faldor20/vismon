@@ -1,26 +1,26 @@
-namespace memscope.history
+namespace vismon.history
 
-priv const PARENT: memscope.collector.Key = memscope.collector.Key { pid: 10, start: 10 }
-priv const CHILD: memscope.collector.Key = memscope.collector.Key { pid: 11, start: 11 }
+priv const PARENT: vismon.collector.Key = vismon.collector.Key { pid: 10, start: 10 }
+priv const CHILD: vismon.collector.Key = vismon.collector.Key { pid: 11, start: 11 }
 
 /// A snapshot `at` seconds in, of a parent holding `ram`, and a child holding 5 while it lives.
-priv fn snap(at: u64, ram: u64, child: bool) -> memscope.collector.Snapshot {
-    let processes: Vec<memscope.collector.Process> = []
+priv fn snap(at: u64, ram: u64, child: bool) -> vismon.collector.Snapshot {
+    let processes: Vec<vismon.collector.Process> = []
     for key in [PARENT, CHILD] {
         if key == CHILD && !child { continue }
-        processes.push(memscope.collector.Process {
+        processes.push(vismon.collector.Process {
             key, ppid: if key == CHILD { 10 } else { 1 }, name: "", command: "", unit: "", exe: "", app: false, own: true, threads: 1
             cpu: .Some(ram.to_f64()), ram: if key == CHILD { 5 } else { ram }, swap: 0, zswap: 0, gpu: .None, gpu_purgeable: 0, vram: 0, partial: false
         })
     }
-    memscope.collector.Snapshot {
+    vismon.collector.Snapshot {
         at: at * SECOND, uptime: at, unit_cache: .None
-        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        system: vismon.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
         gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor: .None, processes
     }
 }
 
-priv fn History.see(mut h: History, s: memscope.collector.Snapshot, keep: Option<memscope.collector.Key>) { h.record(s, memscope.tree.Forest.of(s, .App), keep) }
+priv fn History.see(mut h: History, s: vismon.collector.Snapshot, keep: Option<vismon.collector.Key>) { h.record(s, vismon.tree.Forest.of(s, .App), keep) }
 
 /// Steps as text: when each starts and ends in seconds, and its RAM.
 priv fn picture(steps: Vec<Step>) -> str {
@@ -87,7 +87,7 @@ test "stored CPU rounds to the same percentage as the live figure" {
     s.processes[0].cpu = .Some(6.46)
     let h = History.new()
     h.see(s, .None)
-    assert memscope.format.percent(h.steps(PARENT, false, .Minute)[0].usage.cpu ?? 0.0) == memscope.format.percent(6.46)
+    assert vismon.format.percent(h.steps(PARENT, false, .Minute)[0].usage.cpu ?? 0.0) == vismon.format.percent(6.46)
 }
 
 test "the machine's CPU goes back 5 minutes, and says nothing where it wasn't measured" {

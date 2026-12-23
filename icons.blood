@@ -1,7 +1,7 @@
 /// Finds and draws the icons of programs. A program is matched to a desktop entry, as launchers show,
 /// and the entry's icon is looked up in the user's icon theme (freedesktop.org's Desktop Entry and
 /// Icon Theme specifications).
-namespace memscope.icons
+namespace vismon.icons
 
 /// What the window asks for.
 pub struct Request {
@@ -29,7 +29,7 @@ const ICONS_READY: u64 = 0x4D54
 
 /// Answers requests until `requests` closes. Programs without an icon are left out of the answer.
 /// It runs on its own thread because the files are often not in memory yet.
-pub fn run(desktop: Desktop, requests: std.sync.Channel<Request>, icons: std.sync.Channel<Icon>) needs { memscope.sampler.Wake, std.sys.Fs } {
+pub fn run(desktop: Desktop, requests: std.sync.Channel<Request>, icons: std.sync.Channel<Icon>) needs { vismon.sampler.Wake, std.sys.Fs } {
     let finder: Option<Finder> = .None
     loop {
         let r = requests.recv() catch { std.sync.ChannelClosed { .. } => return () }
@@ -41,7 +41,7 @@ pub fn run(desktop: Desktop, requests: std.sync.Channel<Request>, icons: std.syn
             if icons.try_send(Icon { exe: p.exe.clone(), side: r.side, pixels: move pixels }).is_err() { return () }
             any = true
         }
-        if any { let _ = memscope.sampler.Wake.post_event(r.window, ICONS_READY, 0, 0, 0) }
+        if any { let _ = vismon.sampler.Wake.post_event(r.window, ICONS_READY, 0, 0, 0) }
         finder = .Some(move f)
     }
 }
@@ -98,7 +98,7 @@ pub fn desktop() -> Desktop needs { std.sys.Env, std.sys.Process } {
         let path = dir.strip_suffix("/") ?? dir.clone()
         if !path.is_empty() && !shares.contains(path) { shares.push(move path) }
     }
-    Desktop { theme: memscope.settings.icon_theme(), shares: move shares }
+    Desktop { theme: vismon.settings.icon_theme(), shares: move shares }
 }
 
 priv fn entries_in(share: str) -> Vec<Entry> needs { std.sys.Fs } {
@@ -174,7 +174,7 @@ priv fn Finder.load(mut f: Finder, name: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// The file of a program's icon, best suited to being drawn `side` pixels wide.
 pub fn Finder.find(f: Finder, p: Program, side: u32) -> Option<str> needs { std.sys.Fs } {
-    let name = memscope.procfs.tidy(file_name(p.exe))
+    let name = vismon.procfs.tidy(file_name(p.exe))
     let package = package_share(p.exe)
     let bundled: Vec<Entry> = if package is .Some(share) { entries_in(share) } else { [] }
     let icon = match_name(bundled, name) ?? match_name(f.entries, name) ?? only_icon(bundled)?

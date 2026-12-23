@@ -1,0 +1,69 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag against package.blood
+        if: github.ref_type == 'tag'
+        run: grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+
+      # Blood runs in bubblewrap inside Nix's sandbox, which Ubuntu's AppArmor rules forbid.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: cachix/install-nix-action@v32
+
+      # Uploads whatever is built below. Pull requests from forks have no token, and only read.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: faldor20
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - run: nix build -L .#checks.x86_64-linux.tests --no-link
+      - run: nix build -L .#default -o result
+      - run: nix build -L .#portable -o portable
+
+      - name: Run the portable binary on this Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-client0 libxcb1 libxcb-randr0
+          portable/bin/vismon --dump | jq -e '.system.total > 0 and (.processes | length > 0)'
+
+      - run: tar -czhf vismon-x86_64-linux.tar.gz --mode=u+w --owner=0 --group=0 --transform 's/^portable/vismon/' portable
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vismon-x86_64-linux
+          path: vismon-x86_64-linux.tar.gz
+
+      # Pinned builds are kept when the cache runs out of room.
+      - name: Keep this release in the cache
+        if: github.ref_type == 'tag'
+        run: cachix pin faldor20 "vismon-$GITHUB_REF_NAME" "$(readlink -f result)"
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vismon-x86_64-linux
+      - run: gh release create "$GITHUB_REF_NAME" vismon-x86_64-linux.tar.gz --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

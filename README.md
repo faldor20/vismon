@@ -1,0 +1,44 @@
+# vismon
+
+A small process monitor for Linux that accounts for all memory: RAM, GPU buffers and swap, per process and grouped by app. It is short for viscera monitor. [SPEC.md](SPEC.md) explains what is measured and how.
+
+It needs x86-64, a Wayland or X11 session, and a Vulkan driver.
+
+## Install
+
+**With Nix**, at a release:
+
+```sh
+nix run github:faldor20/vismon/v0.1.0
+```
+
+Nix asks whether to trust the binary cache. Accept to download the build instead of compiling it. Only users in `trusted-users` can accept; others can add the cache to their system's settings:
+
+```nix
+nix.settings = {
+  substituters = [ "https://faldor20.cachix.org" ];
+  trusted-public-keys = [ "faldor20.cachix.org-1:QoPMPoOLOz3R6XI06HpVmgGnKulciorVLrBHMFt9OXM=" ];
+};
+```
+
+As a flake input:
+
+```nix
+inputs.vismon.url = "github:faldor20/vismon/v0.1.0";
+# then use inputs.vismon.packages.x86_64-linux.default
+```
+
+Don't make its `nixpkgs` follow yours: that changes the build, so the cache no longer has it.
+
+**Without Nix**, download `vismon-x86_64-linux.tar.gz` from [Releases](https://github.com/faldor20/vismon/releases). It needs glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 39) or later, and `libwayland-client`, `libxcb` and `libxcb-randr`, which desktops have. Everything else is linked in. NixOS can't run this one.
+
+## Develop
+
+```sh
+nix develop        # needs Blood 0.0.19 in ~/.blood
+blood test
+nix build          # needs only Nix
+nix build .#portable
+```
+
+To release, set the version in `package.blood`, commit, and push a tag such as `v0.1.0`. CI builds it, fills the cache and publishes the binary.

@@ -1,10 +1,10 @@
 /// A process monitor that accounts for all memory. See SPEC.md.
-namespace memscope
+namespace vismon
 
 /// Prints one snapshot as JSON, over two ticks because CPU use needs an interval.
-fn dump() needs { std.sys.Host, memscope.display.Display } {
-    let c = memscope.collector.Collector.open(memscope.collector.find_compositor(memscope.settings.load().compositor))
-    let focus = memscope.collector.Focus {}
+fn dump() needs { std.sys.Host, vismon.display.Display } {
+    let c = vismon.collector.Collector.open(vismon.collector.find_compositor(vismon.settings.load().compositor))
+    let focus = vismon.collector.Focus {}
     let _ = c.tick(focus, std.time.millis(10_000))
     std.sys.Clock.sleep(std.time.millis(500))
     let snap = c.tick(focus, std.time.millis(0))
@@ -12,10 +12,10 @@ fn dump() needs { std.sys.Host, memscope.display.Display } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, memscope.sampler.Wake, memscope.display.Netlink, memscope.signal.Pidfd, memscope.display.Display.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, vismon.sampler.Wake, vismon.display.Netlink, vismon.signal.Pidfd, vismon.display.Display.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
         if std.os.args().contains("--dump") { dump() } else { 
-            let set = memscope.settings.load()
-            memscope.window.run(set, memscope.collector.find_compositor(set.compositor))
+            let set = vismon.settings.load()
+            vismon.window.run(set, vismon.collector.find_compositor(set.compositor))
         }
     }
     0

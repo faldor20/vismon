@@ -1,17 +1,17 @@
-/// What the user has chosen, kept between runs in `$XDG_CONFIG_HOME/memscope/config.json`.
-namespace memscope.settings
+/// What the user has chosen, kept between runs in `$XDG_CONFIG_HOME/vismon/config.json`.
+namespace vismon.settings
 
 @derive(Copy, Eq, std.Json)
 pub enum Theme { System, Light, Dark }
 
 @derive(Eq, std.Json)
 pub struct Settings {
-    pub group: memscope.tree.Group = .App
+    pub group: vismon.tree.Group = .App
     pub rollup: bool = true
-    pub sort: memscope.tree.Column = .InRam
+    pub sort: vismon.tree.Column = .InRam
     pub descending: bool = true
     /// Columns left out of the table.
-    pub hidden: Vec<memscope.tree.Column> = []
+    pub hidden: Vec<vismon.tree.Column> = []
     /// Seconds between samples while the window is focused.
     pub refresh: u64 = 2
     pub theme: Theme = .System
@@ -37,7 +37,7 @@ pub fn Settings.save(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.
 
 priv fn file() -> Option<str> needs { std.sys.Env } {
     let dir = std.sys.config_dir() ?? return .None
-    .Some(std.path.join(dir, "memscope/config.json"))
+    .Some(std.path.join(dir, "vismon/config.json"))
 }
 
 /// Whether the desktop asks for a dark theme, from the settings portal. Dark when nothing answers.

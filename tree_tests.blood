@@ -1,19 +1,19 @@
-namespace memscope.tree
+namespace vismon.tree
 
 priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None }
 
-priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> memscope.collector.Snapshot {
-    let processes: Vec<memscope.collector.Process> = []
+priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snapshot {
+    let processes: Vec<vismon.collector.Process> = []
     for f in fakes {
-        processes.push(memscope.collector.Process {
-            key: memscope.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
+        processes.push(vismon.collector.Process {
+            key: vismon.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
             ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, own: true, threads: 1
             cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none()
         })
     }
-    memscope.collector.Snapshot {
+    vismon.collector.Snapshot {
         at: 0, uptime: 0, unit_cache: .None
-        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        system: vismon.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
         gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor, processes
     }
 }
@@ -28,20 +28,20 @@ priv fn picture(rows: Vec<Row>) -> str {
     move out
 }
 
-priv fn arrange(s: memscope.collector.Snapshot, c: Choice, mut order: Order, hold: bool) -> Vec<Row> { Forest.of(s, c.group).rows(s.processes, c, mut order, hold) }
+priv fn arrange(s: vismon.collector.Snapshot, c: Choice, mut order: Order, hold: bool) -> Vec<Row> { Forest.of(s, c.group).rows(s.processes, c, mut order, hold) }
 
-priv fn see(s: memscope.collector.Snapshot, c: Choice) -> str {
+priv fn see(s: vismon.collector.Snapshot, c: Choice) -> str {
     let order = Order {}
     picture(arrange(s, c, mut order, false))
 }
 
-priv fn open_all(s: memscope.collector.Snapshot) -> Set<memscope.collector.Key> {
-    let out: Set<memscope.collector.Key> = Set.new()
+priv fn open_all(s: vismon.collector.Snapshot) -> Set<vismon.collector.Key> {
+    let out: Set<vismon.collector.Key> = Set.new()
     for p in s.processes { out.insert(p.key) }
     move out
 }
 
-priv fn family() -> memscope.collector.Snapshot {
+priv fn family() -> vismon.collector.Snapshot {
     snap([Fake { pid: 10, ram: 100 }, Fake { pid: 11, ppid: 10, ram: 20, gpu: .Some(300) }, Fake { pid: 12, ppid: 11, ram: 5 }, Fake { pid: 13, ppid: 10, ram: 50 }, Fake { pid: 20, ram: 200 }], .None)
 }
 
@@ -110,7 +110,7 @@ test "sums skip what's unknown and carry the partial mark" {
     assert r[1].usage.gpu.is_none()
 }
 
-priv fn ten_first(s: memscope.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }
+priv fn ten_first(s: vismon.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }
 
 test "sorting by each column goes both ways" {
     let s = snap([Fake { pid: 10, name: "b", ram: 1, swap: 9, cpu: .Some(1.0), gpu: .Some(50) }, Fake { pid: 11, name: "A", ram: 2, swap: 8, cpu: .Some(3.0), gpu: .Some(40) }], .None)
@@ -133,18 +133,18 @@ test "a held order survives new values, and new processes join at the end" {
 }
 
 test "sizes and percentages read well at the unit boundaries" {
-    assert memscope.format.size(0) == "0"
-    assert memscope.format.size(500) == "<1 M"
-    assert memscope.format.size(120 * 1024) == "120 M"
-    assert memscope.format.size(999 * 1024) == "999 M"
-    assert memscope.format.size(1000 * 1024 - 100) == "1.0 G"
-    assert memscope.format.size(1024 * 1024 - 100) == "1.0 G"
-    assert memscope.format.size(7_025_459) == "6.7 G"
-    assert memscope.format.estimate(120 * 1024, true) == "~120 M"
-    assert memscope.format.estimate(500, true) == "<1 M"
-    assert memscope.format.percent(0.0) == "0%"
-    assert memscope.format.percent(0.42) == "0.4%"
-    assert memscope.format.percent(104.6) == "105%"
+    assert vismon.format.size(0) == "0"
+    assert vismon.format.size(500) == "<1 M"
+    assert vismon.format.size(120 * 1024) == "120 M"
+    assert vismon.format.size(999 * 1024) == "999 M"
+    assert vismon.format.size(1000 * 1024 - 100) == "1.0 G"
+    assert vismon.format.size(1024 * 1024 - 100) == "1.0 G"
+    assert vismon.format.size(7_025_459) == "6.7 G"
+    assert vismon.format.estimate(120 * 1024, true) == "~120 M"
+    assert vismon.format.estimate(500, true) == "<1 M"
+    assert vismon.format.percent(0.0) == "0%"
+    assert vismon.format.percent(0.42) == "0.4%"
+    assert vismon.format.percent(104.6) == "105%"
 }
 
 test "a forest totals a process with its descendants" {
@@ -154,10 +154,10 @@ test "a forest totals a process with its descendants" {
 }
 
 test "durations use the largest unit that fits" {
-    assert memscope.format.duration(0) == "0 s"
-    assert memscope.format.duration(125) == "2 min 5 s"
-    assert memscope.format.duration(600) == "10 min"
-    assert memscope.format.duration(3 * 3600 + 720) == "3 h 12 min"
-    assert memscope.format.duration(21_600) == "6 h"
-    assert memscope.format.duration(5 * 86_400) == "5 days"
+    assert vismon.format.duration(0) == "0 s"
+    assert vismon.format.duration(125) == "2 min 5 s"
+    assert vismon.format.duration(600) == "10 min"
+    assert vismon.format.duration(3 * 3600 + 720) == "3 h 12 min"
+    assert vismon.format.duration(21_600) == "6 h"
+    assert vismon.format.duration(5 * 86_400) == "5 days"
 }

@@ -4,7 +4,7 @@
 /// Most sources are cheap enough to read every tick. `smaps_rollup` isn't: the kernel walks the
 /// process's page tables for it. Those reads share a time budget, and between them RAM is the last
 /// PSS moved by however much RSS has changed since.
-namespace memscope.collector
+namespace vismon.collector
 
 /// PIDs get reused, so a process is its PID and when it started.
 @derive(Copy, Eq, std.Hash, std.Json)
@@ -26,7 +26,7 @@ pub struct Process {
     pub unit: str
     /// The program file it runs, empty when the kernel won't say.
     pub exe: str
-    /// Runs as the user memscope runs as.
+    /// Runs as the user vismon runs as.
     pub own: bool
     /// Connected to the display server at some point since it started running `exe`.
     pub app: bool
@@ -90,7 +90,7 @@ pub struct Snapshot {
     pub gpu_attributed: u64
     /// Compressed swap traced to a process.
     pub zswap_attributed: u64
-    /// Most of the user's own processes refuse to be read, which means memscope itself runs in a
+    /// Most of the user's own processes refuse to be read, which means vismon itself runs in a
     /// user namespace such as an AppImage's.
     pub sandboxed: bool
     /// The Wayland compositor's PID.
@@ -116,7 +116,7 @@ const PSS_MOVED_NS: u64 = 45 * SECOND
 const PSS_STILL_NS: u64 = 300 * SECOND
 /// The change in the machine's GPU memory or compressed swap that can't wait for the next rescan.
 const BIG_CHANGE_KIB: u64 = 64 * 1024
-/// USER_HZ, and the page size on every machine memscope targets.
+/// USER_HZ, and the page size on every machine vismon targets.
 const TICKS_PER_SECOND: u64 = 100
 const PAGE_KIB: u64 = 4
 
@@ -170,7 +170,7 @@ pub struct Collector {
     priv uid: u64
     priv ticked_at: Option<u64> = .None
     /// The cores' work at the last tick.
-    priv load: Option<memscope.procfs.Load> = .None
+    priv load: Option<vismon.procfs.Load> = .None
     priv scanned_at: Option<u64> = .None
     priv full_scan_at: Option<u64> = .None
     /// The machine's GPU memory when every client was last read.
@@ -184,7 +184,7 @@ pub struct Collector {
 
 pub fn Collector.open(compositor: Option<u32>) -> Collector needs { std.sys.Fs } {
     let c = Collector { compositor, uid: 0 }
-    if load("/proc/self/status", mut c.buf) is .Read { c.uid = memscope.procfs.count(c.buf, b"Uid") }
+    if load("/proc/self/status", mut c.buf) is .Read { c.uid = vismon.procfs.count(c.buf, b"Uid") }
     move c
 }
 
@@ -220,7 +220,7 @@ priv fn load(path: str, mut buf: std.bytes.Bytes) -> Load needs { std.sys.Fs } {
 
 /// Reads one snapshot. `budget` is the average time a tick may spend on PSS; whatever it leaves out
 /// is estimated.
-pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration) -> Snapshot needs { std.sys.Fs, std.sys.Clock, memscope.display.Display } {
+pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration) -> Snapshot needs { std.sys.Fs, std.sys.Clock, vismon.display.Display } {
     let now = std.sys.Clock.now()
     let full = due(c.full_scan_at, now, FULL_RESCAN_NS)
     let scan: Scan = if full { .Full } else if due(c.scanned_at, now, RESCAN_NS) { .Changed } else { .New }
@@ -229,7 +229,7 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     let rescanned = !(scan is .New)
     let procs = c.sweep(now, scan)
     if rescanned {
-        let clients = memscope.display.Display.clients()
+        let clients = vismon.display.Display.clients()
         for p in mut procs { for s in p.sockets { if clients.contains(s) { p.app = true } } }
     }
     c.ticked_at = .Some(now)
@@ -240,12 +240,12 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     for p in mut procs { if p.pss.is_none() { c.measure_rough(mut p) } }
 
     let _ = load("/proc/vmstat", mut c.buf)
-    let written = memscope.procfs.counter(c.buf, b"pswpout") * PAGE_KIB
+    let written = vismon.procfs.counter(c.buf, b"pswpout") * PAGE_KIB
     let _ = load("/proc/meminfo", mut c.buf)
     let machine = system(c.buf, attributed, written)
-    if load("/proc/swaps", mut c.buf) is .Read { machine.swap_on_disk = std.num.min(machine.swap_on_disk, memscope.procfs.disk_swap(c.buf)) }
+    if load("/proc/swaps", mut c.buf) is .Read { machine.swap_on_disk = std.num.min(machine.swap_on_disk, vismon.procfs.disk_swap(c.buf)) }
     let _ = load("/sys/module/zswap/parameters/enabled", mut c.buf)
-    machine.has_zswap = memscope.procfs.switched_on(c.buf) || machine.zswap > 0
+    machine.has_zswap = vismon.procfs.switched_on(c.buf) || machine.zswap > 0
     c.measure_load(mut machine)
     if (rescanned && (machine.has_zswap || c.zswap_total > 0)) || apart(machine.zswap, c.zswap_total) >= BIG_CHANGE_KIB {
         c.zswap_total = machine.zswap
@@ -264,7 +264,7 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     let _ = load("/proc/uptime", mut c.buf)
     let snap = Snapshot {
         at: now
-        uptime: memscope.procfs.uptime(c.buf)
+        uptime: vismon.procfs.uptime(c.buf)
         unit_cache
         system: machine
         gpu_attributed: attributed
@@ -280,7 +280,7 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
 
 priv fn Collector.measure_load(mut c: Collector, mut machine: System) needs { std.sys.Fs } {
     let _ = load("/proc/stat", mut c.buf)
-    let l = memscope.procfs.load(c.buf) ?? return ()
+    let l = vismon.procfs.load(c.buf) ?? return ()
     machine.cores = l.cores
     if c.load is .Some(last) && l.all > last.all {
         // The kernel's idle times can step back a little, which makes the rest seem to jump.
@@ -303,7 +303,7 @@ priv fn Collector.sweep(mut c: Collector, now: u64, scan: Scan) -> Vec<Tracked> 
         let pid = (std.num.parse_u64(e.name) ?? continue).to_u32()
         if c.kernel_threads.contains(pid) { continue }
         if !(load("/proc/$pid/stat", mut c.buf) is .Read) { continue }
-        let st = memscope.procfs.stat(c.buf) ?? continue
+        let st = vismon.procfs.stat(c.buf) ?? continue
         if st.kernel_thread { c.kernel_threads.insert(pid); continue }
 
         let key = Key { pid, start: st.start }
@@ -332,13 +332,13 @@ priv fn Collector.sweep(mut c: Collector, now: u64, scan: Scan) -> Vec<Tracked> 
 priv fn Collector.identify(mut c: Collector, mut p: Tracked, comm: str) needs { std.sys.Fs } {
     let pid = p.key.pid
     p.comm = comm.clone()
-    if load("/proc/$pid/status", mut c.buf) is .Read { p.own = memscope.procfs.count(c.buf, b"Uid") == c.uid }
+    if load("/proc/$pid/status", mut c.buf) is .Read { p.own = vismon.procfs.count(c.buf, b"Uid") == c.uid }
     let _ = load("/proc/$pid/cmdline", mut c.buf)
-    p.name = memscope.procfs.display_name(c.buf, comm)
-    p.command = memscope.procfs.command(c.buf)
+    p.name = vismon.procfs.display_name(c.buf, comm)
+    p.command = vismon.procfs.command(c.buf)
     let _ = load("/proc/$pid/cgroup", mut c.buf)
-    p.unit = memscope.procfs.unit(c.buf)
-    p.cgroup = memscope.procfs.cgroup(c.buf)
+    p.unit = vismon.procfs.unit(c.buf)
+    p.cgroup = vismon.procfs.cgroup(c.buf)
     // An updated program's old file is marked, but it's still the same program.
     let target = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
     let exe = (target.strip_suffix(" (deleted)") ?? target).clone()
@@ -365,11 +365,11 @@ priv fn Collector.scan_descriptors(mut c: Collector, mut p: Tracked, scan: Scan)
     for e in entries {
         let target = std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") ?? continue
         followed += 1
-        if memscope.procfs.socket(target) is .Some(inode) { p.sockets.push(inode); continue }
+        if vismon.procfs.socket(target) is .Some(inode) { p.sockets.push(inode); continue }
         if !target.starts_with("/dev/dri/") { continue }
         let path = "/proc/$pid/fdinfo/${e.name}"
         if !(load(path, mut c.buf) is .Read) { continue }
-        let client = memscope.procfs.gpu_client(c.buf) ?? continue
+        let client = vismon.procfs.gpu_client(c.buf) ?? continue
         if seen.contains(client.id) { continue }
         seen.push(client.id.clone())
         paths.push(move path)
@@ -382,7 +382,7 @@ priv fn Collector.scan_descriptors(mut c: Collector, mut p: Tracked, scan: Scan)
 /// one's buffers in the kernel, and the total in `meminfo` moves with any of them.
 priv fn Collector.gpu_moved(mut c: Collector, rescanned: bool) -> bool needs { std.sys.Fs } {
     let _ = load("/proc/meminfo", mut c.buf)
-    let total = memscope.procfs.size(c.buf, b"GPUActive") + memscope.procfs.size(c.buf, b"GPUReclaim")
+    let total = vismon.procfs.size(c.buf, b"GPUActive") + vismon.procfs.size(c.buf, b"GPUReclaim")
     let still = c.gpu_total is .Some(last) && total != 0 && apart(total, last) < BIG_CHANGE_KIB
     if still && !rescanned { return false }
     c.gpu_total = .Some(total)
@@ -391,14 +391,14 @@ priv fn Collector.gpu_moved(mut c: Collector, rescanned: bool) -> bool needs { s
 
 /// What each of `p`'s DRM descriptors reports, looking for them again if one has been closed or
 /// reused, since a duplicate may still hold its client.
-priv fn Collector.gpu_clients(mut c: Collector, mut p: Tracked) -> Vec<memscope.procfs.GpuClient> needs { std.sys.Fs } {
+priv fn Collector.gpu_clients(mut c: Collector, mut p: Tracked) -> Vec<vismon.procfs.GpuClient> needs { std.sys.Fs } {
     for retry in [false, true] {
         let paths = p.gpu_paths.clone() ?? return []
-        let out: Vec<memscope.procfs.GpuClient> = []
+        let out: Vec<vismon.procfs.GpuClient> = []
         for path in paths {
             // A failed read leaves `buf` empty, which parses as no client.
             let _ = load(path, mut c.buf)
-            if memscope.procfs.gpu_client(c.buf) is .Some(g) { out.push(move g) }
+            if vismon.procfs.gpu_client(c.buf) is .Some(g) { out.push(move g) }
         }
         if retry || out.len() == paths.len() { return move out }
         c.scan_descriptors(mut p, .Full)
@@ -459,7 +459,7 @@ priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: 
         procs[i].tried = .Some(Attempt { at: now, rss })
         procs[i].denied = got is .Denied
         procs[i].pss = if got is .Read {
-            .Some(Pss { ram: memscope.procfs.size(c.buf, b"Pss"), swap: memscope.procfs.size(c.buf, b"SwapPss"), rss })
+            .Some(Pss { ram: vismon.procfs.size(c.buf, b"Pss"), swap: vismon.procfs.size(c.buf, b"SwapPss"), rss })
         } else { .None }
     }
     let owed = c.pss_debt_ns + (std.sys.Clock.now() - began)
@@ -470,8 +470,8 @@ priv fn Collector.measure_rough(mut c: Collector, mut p: Tracked) needs { std.sy
     if p.rough is .Some(r) && r.rss == p.rss { return () }
     let pid = p.key.pid
     if !(load("/proc/$pid/status", mut c.buf) is .Read) { return () }
-    let ram = memscope.procfs.size(c.buf, b"RssAnon") + memscope.procfs.size(c.buf, b"RssShmem")
-    p.rough = .Some(Pss { ram, swap: memscope.procfs.size(c.buf, b"VmSwap"), rss: p.rss })
+    let ram = vismon.procfs.size(c.buf, b"RssAnon") + vismon.procfs.size(c.buf, b"RssShmem")
+    p.rough = .Some(Pss { ram, swap: vismon.procfs.size(c.buf, b"VmSwap"), rss: p.rss })
 }
 
 /// A cgroup with processes in it. `pool` is the RAM its compressed swap takes, and `held` what that
@@ -509,8 +509,8 @@ priv fn Collector.group_of(mut c: Collector, path: str, mut groups: Vec<Group>, 
     if path.len() < 2 { return .None }
     if at.get_cloned(path) is .Some(known) { return known }
     let found: Option<u64> = if load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read {
-        let pool = memscope.procfs.counter(c.buf, b"zswap") / 1024
-        let held = memscope.procfs.counter(c.buf, b"zswapped") / 1024
+        let pool = vismon.procfs.counter(c.buf, b"zswap") / 1024
+        let held = vismon.procfs.counter(c.buf, b"zswapped") / 1024
         groups.push(Group { path: path.clone(), pool, held })
         .Some(groups.len() - 1)
     } else { c.group_of(parent(path), mut groups, mut at) }
@@ -524,7 +524,7 @@ priv fn Collector.measure_unit_cache(mut c: Collector, p: Tracked) -> Option<u64
     if p.unit.is_empty() { return .None }
     let path = p.cgroup[..at + 1 + p.unit.len()]
     if !(load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read) { return .None }
-    .Some((memscope.procfs.counter(c.buf, b"active_file") + memscope.procfs.counter(c.buf, b"inactive_file")) / 1024)
+    .Some((vismon.procfs.counter(c.buf, b"active_file") + vismon.procfs.counter(c.buf, b"inactive_file")) / 1024)
 }
 
 /// How many seconds ago a process started.
@@ -554,22 +554,22 @@ priv fn Tracked.report(p: Tracked) -> Process {
 
 /// `swap_written` is everything ever written to the swap device. Until zswap fills up it stays 0.
 priv fn system(meminfo: [u8], gpu_attributed: u64, swap_written: u64) -> System {
-    let total = memscope.procfs.size(meminfo, b"MemTotal")
-    let gpu_estimated = memscope.procfs.value(meminfo, b"GPUActive").is_empty()
-    let swap_total = memscope.procfs.size(meminfo, b"SwapTotal")
-    let swap_free = memscope.procfs.size(meminfo, b"SwapFree")
-    let swap_compressed = memscope.procfs.size(meminfo, b"Zswapped")
-    let in_ram = swap_compressed + memscope.procfs.size(meminfo, b"SwapCached")
+    let total = vismon.procfs.size(meminfo, b"MemTotal")
+    let gpu_estimated = vismon.procfs.value(meminfo, b"GPUActive").is_empty()
+    let swap_total = vismon.procfs.size(meminfo, b"SwapTotal")
+    let swap_free = vismon.procfs.size(meminfo, b"SwapFree")
+    let swap_compressed = vismon.procfs.size(meminfo, b"Zswapped")
+    let in_ram = swap_compressed + vismon.procfs.size(meminfo, b"SwapCached")
     let s = System {
         total
-        available: memscope.procfs.size(meminfo, b"MemAvailable")
-        apps: memscope.procfs.size(meminfo, b"AnonPages") + memscope.procfs.size(meminfo, b"Shmem")
-        gpu: if gpu_estimated { gpu_attributed } else { memscope.procfs.size(meminfo, b"GPUActive") + memscope.procfs.size(meminfo, b"GPUReclaim") }
+        available: vismon.procfs.size(meminfo, b"MemAvailable")
+        apps: vismon.procfs.size(meminfo, b"AnonPages") + vismon.procfs.size(meminfo, b"Shmem")
+        gpu: if gpu_estimated { gpu_attributed } else { vismon.procfs.size(meminfo, b"GPUActive") + vismon.procfs.size(meminfo, b"GPUReclaim") }
         gpu_estimated
-        kernel: memscope.procfs.size(meminfo, b"Slab") + memscope.procfs.size(meminfo, b"PageTables") + memscope.procfs.size(meminfo, b"KernelStack")
-        zswap: memscope.procfs.size(meminfo, b"Zswap")
-        cache: memscope.procfs.size(meminfo, b"Active(file)") + memscope.procfs.size(meminfo, b"Inactive(file)")
-        free: memscope.procfs.size(meminfo, b"MemFree")
+        kernel: vismon.procfs.size(meminfo, b"Slab") + vismon.procfs.size(meminfo, b"PageTables") + vismon.procfs.size(meminfo, b"KernelStack")
+        zswap: vismon.procfs.size(meminfo, b"Zswap")
+        cache: vismon.procfs.size(meminfo, b"Active(file)") + vismon.procfs.size(meminfo, b"Inactive(file)")
+        free: vismon.procfs.size(meminfo, b"MemFree")
         other: 0
         swap_total
         swap_free

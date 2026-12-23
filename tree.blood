@@ -1,6 +1,6 @@
 /// Groups a snapshot's processes by app and parent, and arranges them into the rows of the table:
 /// rolled up, sorted and filtered. Pure, apart from the `Order` it keeps between snapshots.
-namespace memscope.tree
+namespace vismon.tree
 
 @derive(Copy, Eq, std.Json)
 pub enum Column { Name, Cpu, InRam, Ram, Gpu, Zswap, Swap }
@@ -17,7 +17,7 @@ pub struct Choice {
     pub sort: Column = .InRam
     pub descending: bool = true
     pub filter: str = ""
-    pub expanded: Set<memscope.collector.Key> = Set.new()
+    pub expanded: Set<vismon.collector.Key> = Set.new()
 }
 
 /// What one process uses, or several together. Sizes are KiB.
@@ -40,7 +40,7 @@ pub enum Branch { Leaf, Closed, Open }
 
 @derive(Copy)
 pub struct Row {
-    pub key: memscope.collector.Key
+    pub key: vismon.collector.Key
     /// Its index in the snapshot's processes.
     pub process: u64
     pub depth: u64
@@ -57,7 +57,7 @@ pub struct Row {
 }
 
 /// The order siblings were last sorted into, so it can be held still under the pointer.
-pub struct Order { priv rank: Map<memscope.collector.Key, u64> = Map.new() }
+pub struct Order { priv rank: Map<vismon.collector.Key, u64> = Map.new() }
 
 pub fn Order.new() -> Order { Order {} }
 
@@ -80,7 +80,7 @@ pub struct Forest {
 
 pub fn Forest.new() -> Forest { Forest {} }
 
-pub fn Forest.of(snap: memscope.collector.Snapshot, group: Group) -> Forest {
+pub fn Forest.of(snap: vismon.collector.Snapshot, group: Group) -> Forest {
     let up = if group is .None { [Option<u64>.None for _ in snap.processes] } else { parents(snap) }
     let f = Forest { nodes: link(snap.processes, up, group is .App) }
     f.roots = [i for i in 0..f.nodes.len() if f.nodes[i].parent.is_none()]
@@ -120,7 +120,7 @@ pub fn Forest.total(f: Forest, process: u64) -> Usage { f.nodes[process].total }
 pub fn Forest.below(f: Forest, process: u64) -> u64 { f.nodes[process].below }
 
 /// The rows to show. `hold` keeps siblings in the order they already have; new ones go last.
-pub fn Forest.rows(f: Forest, procs: Vec<memscope.collector.Process>, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
+pub fn Forest.rows(f: Forest, procs: Vec<vismon.collector.Process>, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
     let needle = std.text.lower(choice.filter.trim())
     let matched: Vec<bool> = [matches(p, needle) for p in procs]
     // Those that match, or have a descendant that does.
@@ -164,7 +164,7 @@ pub fn Forest.rows(f: Forest, procs: Vec<memscope.collector.Process>, choice: Ch
 
 /// Pushes siblings so that they pop in the order they're shown: the one they had, then by the
 /// chosen column, then by PID.
-priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<memscope.collector.Process>, choice: Choice, mut order: Order, mut stack: Vec<(u64, u64)>) {
+priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<vismon.collector.Process>, choice: Choice, mut order: Order, mut stack: Vec<(u64, u64)>) {
     let sorted: Vec<(u64, u64)> = [(order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, i) for i in siblings]
     sorted.sort_by { x, y =>
         let i = x.1
@@ -180,7 +180,7 @@ priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<me
 
 /// Processes that start whole sessions: init, the user's service manager, and the compositor with
 /// whatever launched it. Everything else would be under them, so their children are top-level.
-priv fn boundaries(procs: Vec<memscope.collector.Process>, at: Map<u32, u64>, compositor: Option<u32>) -> Set<u32> {
+priv fn boundaries(procs: Vec<vismon.collector.Process>, at: Map<u32, u64>, compositor: Option<u32>) -> Set<u32> {
     let out: Set<u32> = Set.new()
     for p in procs {
         if p.key.pid == 1 || (p.name == "systemd" && std.text.contains(p.command, "--user")) { out.insert(p.key.pid) }
@@ -194,7 +194,7 @@ priv fn boundaries(procs: Vec<memscope.collector.Process>, at: Map<u32, u64>, co
 }
 
 /// Each process's parent, unless that is a boundary or has exited.
-priv fn parents(snap: memscope.collector.Snapshot) -> Vec<Option<u64>> {
+priv fn parents(snap: vismon.collector.Snapshot) -> Vec<Option<u64>> {
     let procs = snap.processes
     let at: Map<u32, u64> = Map.new()
     for i in 0..procs.len() { at.insert(procs[i].key.pid, i) }
@@ -211,13 +211,13 @@ priv fn parents(snap: memscope.collector.Snapshot) -> Vec<Option<u64>> {
 
 /// Whether a process is an app of its own rather than part of its parent. The helpers of a browser
 /// connect to the display too, but run the same program as it.
-priv fn stands_alone(p: memscope.collector.Process, parent: memscope.collector.Process) -> bool {
+priv fn stands_alone(p: vismon.collector.Process, parent: vismon.collector.Process) -> bool {
     p.app && (p.exe.is_empty() || p.exe != parent.exe)
 }
 
 /// What started an app that would otherwise be under its parent, as in `ghostty › fish`. Empty for
 /// every other process.
-pub fn origin(snap: memscope.collector.Snapshot, process: u64) -> str {
+pub fn origin(snap: vismon.collector.Snapshot, process: u64) -> str {
     let up = parents(snap)
     let out = ""
     let at = process
@@ -233,13 +233,13 @@ pub fn origin(snap: memscope.collector.Snapshot, process: u64) -> str {
 }
 
 /// Whether ending this process ends the session.
-pub fn holds_session(snap: memscope.collector.Snapshot, process: u64) -> bool {
+pub fn holds_session(snap: vismon.collector.Snapshot, process: u64) -> bool {
     let at: Map<u32, u64> = Map.new()
     for i in 0..snap.processes.len() { at.insert(snap.processes[i].key.pid, i) }
     boundaries(snap.processes, at, snap.compositor).contains(snap.processes[process].key.pid)
 }
 
-priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
+priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
         let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial }
@@ -265,7 +265,7 @@ priv fn add(a: Usage, b: Usage) -> Usage {
     }
 }
 
-priv fn matches(p: memscope.collector.Process, needle: str) -> bool {
+priv fn matches(p: vismon.collector.Process, needle: str) -> bool {
     needle.is_empty() || std.text.contains(std.text.lower(p.name), needle)
         || std.text.contains(std.text.lower(p.command), needle) || "${p.key.pid}" == needle
 }
