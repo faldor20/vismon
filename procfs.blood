@@ -1,0 +1,200 @@
+/// Pure parsers for the kernel's text formats. Nothing here reads a file, so every parser is tested
+/// on captured text. All sizes come out in KiB.
+namespace memscope.procfs
+
+@derive(Eq, Show)
+pub struct Stat {
+    pub comm: str
+    pub ppid: u32
+    pub kernel_thread: bool
+    /// User plus system time, in clock ticks.
+    pub cpu_ticks: u64
+    pub threads: u32
+    /// Clock ticks after boot. With the PID, this identifies a process for good.
+    pub start: u64
+    pub rss_pages: u64
+}
+
+/// One DRM client's buffers, as seen through one descriptor.
+@derive(Eq, Show)
+pub struct GpuClient {
+    /// `drm-pdev` and `drm-client-id`: the same pair on two descriptors is the same memory.
+    pub id: str = ""
+    /// Resident in system RAM.
+    pub resident: u64 = 0
+    /// The part of `resident` that other clients also hold.
+    pub shared: u64 = 0
+    pub purgeable: u64 = 0
+    /// Resident on a discrete card, so not in system RAM.
+    pub vram: u64 = 0
+}
+
+const PF_KTHREAD: u64 = 0x0020_0000
+
+priv fn number(text: [u8]) -> u64 {
+    let at: u64 = 0
+    std.bytes.parse_u64(text, 10, mut at) ?? 0
+}
+
+/// The text after `key:` on the line that starts with it, or nothing when no line does.
+pub fn value(text: [u8], key: [u8]) -> [u8] from { text } { after(text, key, ':') }
+
+priv fn after(text: [u8], key: [u8], separator: u8) -> [u8] from { text } {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        if line.len() > key.len() && line[key.len()] == separator && line.starts_with(key) {
+            return line[key.len() + 1..].trim_ascii()
+        }
+        at = end + 1
+    }
+    text[..0]
+}
+
+/// A size such as `12 kB`, `3 MiB` or a bare byte count, which is how DRM drivers write a size
+/// that isn't a whole number of KiB.
+priv fn kib(text: [u8]) -> u64 {
+    let n = number(text)
+    if text.ends_with(b"MiB") { return n * 1024 }
+    if text.ends_with(b"kB") || text.ends_with(b"KiB") { return n }
+    n / 1024
+}
+
+/// The plain number on the `key:` line, or 0.
+pub fn count(text: [u8], key: [u8]) -> u64 { number(value(text, key)) }
+
+/// The size on the `key:` line, or 0 when there's no such line.
+pub fn size(text: [u8], key: [u8]) -> u64 { kib(value(text, key)) }
+
+/// The number on the `key ` line of a file that has no colons, such as `/proc/vmstat`, or 0.
+pub fn counter(text: [u8], key: [u8]) -> u64 { number(after(text, key, ' ')) }
+
+/// `/proc/PID/stat`. The name can hold spaces and parentheses, so fields count from the last `)`.
+pub fn stat(text: [u8]) -> Option<Stat> {
+    let open = std.bytes.find_byte_opt(text, '(')?
+    let close = std.bytes.rfind_byte(text, ')')?
+    if close <= open { return .None }
+    let s = Stat {
+        comm: std.text.from_utf8_lossy(text[open + 1..close])
+        ppid: 0, kernel_thread: false, cpu_ticks: 0, threads: 0, start: 0, rss_pages: 0
+    }
+    let at = close + 2
+    // Numbered as in proc_pid_stat(5), where the state after the name is field 3.
+    let field: u64 = 3
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ' ')
+        let n = number(text[at..end])
+        match field {
+            4 => s.ppid = n.to_u32()
+            9 => s.kernel_thread = n & PF_KTHREAD != 0
+            14 | 15 => s.cpu_ticks += n
+            20 => s.threads = n.to_u32()
+            22 => s.start = n
+            24 => { s.rss_pages = n; return .Some(move s) }
+            _ => ()
+        }
+        at = end + 1
+        field += 1
+    }
+    .None
+}
+
+/// `/proc/PID/fdinfo/FD`, or `.None` when the descriptor isn't a DRM client.
+pub fn gpu_client(text: [u8]) -> Option<GpuClient> {
+    let id = std.text.from_utf8_lossy(value(text, b"drm-client-id"))
+    if id.is_empty() { return .None }
+    let dev = std.text.from_utf8_lossy(value(text, b"drm-pdev"))
+    let c = GpuClient { id: "$dev/$id" }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        let colon = std.bytes.find_byte_opt(line, ':') ?? continue
+        let amount = kib(line[colon + 1..].trim_ascii())
+        let key = line[..colon]
+        if key.starts_with(b"drm-resident-") {
+            if on_card(key[13..]) { c.vram += amount } else { c.resident += amount }
+        } else if key.starts_with(b"drm-shared-") {
+            if !on_card(key[11..]) { c.shared += amount }
+        } else if key.starts_with(b"drm-purgeable-") {
+            if !on_card(key[14..]) { c.purgeable += amount }
+        }
+    }
+    .Some(move c)
+}
+
+/// amdgpu and xe say `vram`; i915 says `local`.
+priv fn on_card(area: [u8]) -> bool { area.starts_with(b"vram") || area.starts_with(b"local") }
+
+/// The path in `/proc/PID/cgroup`, from the root of the cgroup tree.
+pub fn cgroup(text: [u8]) -> str { std.text.from_utf8_lossy(value(text, b"0:")) }
+
+/// The systemd unit in `/proc/PID/cgroup`: the innermost service or scope.
+pub fn unit(text: [u8]) -> str {
+    let rest = value(text, b"0:")
+    loop {
+        let slash = std.bytes.rfind_byte(rest, '/') ?? return ""
+        let leaf = rest[slash + 1..]
+        if leaf.ends_with(b".service") || leaf.ends_with(b".scope") { return std.text.from_utf8_lossy(leaf) }
+        rest = rest[..slash]
+    }
+}
+
+/// A readable command line from `/proc/PID/cmdline`, whose arguments end in NUL.
+pub fn command(raw: [u8]) -> str {
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == 0 || raw[end - 1] == ' ') { end -= 1 }
+    std.text.from_utf8_lossy(raw[..end]).replace("\0", " ")
+}
+
+/// The name a row shows: the program, then its role in brackets when it states one.
+/// `raw` is `/proc/PID/cmdline`; `comm` stands in when that's empty.
+pub fn display_name(raw: [u8], comm: str) -> str {
+    let text = command(raw)
+    if text.is_empty() { return tidy(comm).clone() }
+    // Some processes overwrite their arguments with one string, so NUL alone can't end the program.
+    let first_nul = std.bytes.find_byte_opt(raw, 0) ?? raw.len()
+    let program = std.text.from_utf8_lossy(raw[..first_nul])
+    let cut = if program.starts_with("/") { program.find(" -") ?? program.len() } else { program.find(" ") ?? program.len() }
+    let path = program[..cut].clone()
+    let base = match std.bytes.rfind_byte(path, '/') { .Some(i) => path[i + 1..].clone(), .None => path.clone() }
+    if path.starts_with("/nix/store/") && base.len() > 33 && path.len() == base.len() + 11 { base = base[33..].clone() }
+    let name = tidy(base)
+    if name.is_empty() { name = tidy(comm) }
+    if role(text) is .Some(r) { "$name ($r)" } else { name }
+}
+
+/// Undoes what wrappers and login shells do to a program's name.
+priv fn tidy(name: str) -> str {
+    let s = name.clone()
+    while s.starts_with(".") && s.ends_with("-wrapped") { s = s[1..s.len() - 8].clone() }
+    if s.starts_with("-") { s = s[1..].clone() }
+    if s.ends_with(":") { s = s[..s.len() - 1].clone() }
+    s
+}
+
+priv fn option(text: str, flag: str) -> Option<str> {
+    let at = text.find(flag) ?? return .None
+    let from = at + flag.len()
+    let to = text.find_from(" ", from) ?? text.len()
+    .Some(text[from..to].clone())
+}
+
+/// Chromium's `--type=`, made specific by the service a utility process runs.
+priv fn role(text: str) -> Option<str> {
+    let kind = option(text, " --type=")?
+    if kind == "gpu-process" { return .Some("gpu") }
+    if kind == "utility" && option(text, " --utility-sub-type=") is .Some(sub) {
+        let dot = std.bytes.find_byte_opt(sub, '.') ?? sub.len()
+        return .Some(sub[..dot].clone())
+    }
+    .Some(move kind)
+}
+
+/// The inode in a socket's descriptor link, such as `socket:[123]`.
+pub fn socket(link: str) -> Option<u64> {
+    let rest = link.strip_prefix("socket:[") ?? return .None
+    (try std.num.parse_u64(rest.strip_suffix("]") ?? "")).ok()
+}

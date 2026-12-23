@@ -1,0 +1,315 @@
+# memscope: a process monitor that accounts for all memory
+
+`memscope` is a working name.
+
+## Problem
+
+Existing monitors rank processes by RSS. On this laptop that hid the largest consumer: about 10 GB of GPU buffers, which an integrated GPU keeps in system RAM. RSS also double-counts shared pages, ignores swap, and shows reclaimable file cache as if an app were using it.
+
+The monitors are expensive too. GNOME Resources, measured on 2026-12-22, used 245 MB PSS, 260 MB of GPU buffers and 11% of a core averaged over 32 minutes.
+
+## Goals
+
+1. Show each process's RAM, GPU memory and swap, scaled against total system RAM.
+2. Group processes by the app they belong to, with a setting to roll descendants up into the parent or not.
+3. Click a process to see its CPU, RAM, GPU and swap over time.
+4. Stay small enough that it never matters on its own list.
+
+## Non-goals for v1
+
+- Killing or renicing processes
+- Network and disk I/O
+- History that survives a restart, or background recording while the app is closed
+- Remote machines, containers as first-class objects, non-Linux systems
+
+## Definitions
+
+Use these terms in the UI and the code.
+
+| Term | Meaning | Source |
+|---|---|---|
+| **RAM** | Proportional set size (PSS): private pages plus a fair share of shared ones | `Pss` in `/proc/PID/smaps_rollup` |
+| **GPU** | GPU buffers resident in system RAM, attributed to one owner | `drm-resident-*` in `/proc/PID/fdinfo/FD` |
+| **Swap** | Proportional swapped-out memory, at uncompressed size | `SwapPss` in `smaps_rollup` |
+| **Zswap** | RAM holding the compressed part of that swap. Estimated per process | cgroup `memory.stat`, shared out by Swap |
+| **In RAM** | RAM + GPU + Zswap. The headline number and default sort | derived |
+| **Self** | One process only | |
+| **Total** | A process plus all its living descendants | |
+| **App** | A process connected to the display server, plus its descendants down to the next app | see App detection |
+| **CPU** | Percent of one core, so 8 cores can reach 800% | `utime + stime` in `/proc/PID/stat` |
+
+Swap itself is never added to In RAM, only the RAM its compressed copy takes. See Zswap attribution.
+
+## Interface
+
+One window: system bar on top, process table below, detail pane under it when a row is selected. A status line at the bottom describes whatever the pointer is over, in place of tooltips.
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ RAM  21.3 / 30.9 GB                                    9.8 available │
+│ [apps ▒▒▒▒|GPU ████████|kernel ▒|zswap ▒▒|cache ░░░░░|free        ]  │
+│ Swap 10.1 G, 0 on disk  [██████              ]                       │
+├──────────────────────────────────────────────────────────────────────┤
+│ [filter…]     Group: App ▾       [x] Roll up children    ⚙          │
+│ Name              CPU  In RAM   RAM   GPU  Zswap  Swap  Share of RAM │
+│ ▾ ardia      24   12%   7.1 G 1.9 G 4.8 G ~0.4 G 0.9 G  [███▌▒    ]  │
+│     ardia (gpu)    3%   4.5 G 0.1 G 4.4 G ~0.0 G 0.1 G  [██▎      ]  │
+│ ▸ t3code     31    8%   3.1 G 2.3 G 0.3 G ~0.5 G 1.0 G  [█▌▒      ]  │
+├──────────────────────────────────────────────────────────────────────┤
+│ ardia (gpu)  pid 1830679   [Self|Total]          [1m] [10m] [6h]     │
+│ Memory (stacked RAM, GPU, Zswap; swap line)    CPU                   │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### System bar
+
+Segments come from `/proc/meminfo` and must add up to `MemTotal`:
+
+| Segment | Fields |
+|---|---|
+| Apps | `AnonPages + Shmem` |
+| GPU | `GPUActive + GPUReclaim` |
+| Kernel | `Slab + PageTables + KernelStack` |
+| Zswap | `Zswap` |
+| Cache | `Active(file) + Inactive(file)`, styled as reclaimable |
+| Free | `MemFree` |
+| Other | the remainder |
+
+On the reference machine these fields left 0.6 GB in Other. The table's RAM column will not sum to Apps, because PSS includes mapped file pages. Hovering a segment's legend entry explains it in the status line.
+
+Used swap is not the same as disk use. The kernel gives every swapped page a slot, including pages that zswap holds in RAM, pages since read back, and all-zero pages that are stored nowhere. On the reference machine 10 GB of swap was in use and nothing had ever been written to disk: 7.7 GB was compressed into 2.9 GB of RAM. The swap line therefore also shows how much can be on disk: used swap less `Zswapped` and `SwapCached`, and never more than `pswpout` in `/proc/vmstat`. This assumes the swap device is a disk, not zram.
+
+If the kernel lacks `GPUActive`, use the sum of attributed GPU memory and label the segment "GPU (estimated)".
+
+### Process table
+
+- **Share of RAM** draws RAM, GPU and Zswap as adjacent solid segments, with full width equal to `MemTotal`. A striped segment follows for Swap less Zswap: the further RAM the process would need if all its swap came back. The status line gives the row's PID, percentage of RAM and command, and what started an app.
+- Columns are sortable, and sorting applies among siblings. The order must not change while the pointer is over a row, unless the user changes the sort or rollup.
+- The filter matches name, command line and PID. It keeps ancestors of matches visible, dimmed.
+- Names use the executable, with a role where one is known, such as `--type=gpu-process` → "gpu". Nix wrapper names (`.foo-wrapped`) and `/nix/store/HASH-` prefixes are stripped.
+- Values from an incomplete source carry a `~` (see Permissions).
+- Keyboard: arrows move and expand, `/` filters, `Enter` opens detail, `Esc` closes it.
+
+### Grouping
+
+| Mode | Hierarchy |
+|---|---|
+| **App** (default) | `ppid` tree, with every app as a top-level row |
+| **Parent** | `ppid` tree as it is |
+| **None** | flat list |
+
+In App and Parent modes, PID 1, the user's `systemd` manager, the compositor and the compositor's ancestors are boundaries: their children become top-level rows. Otherwise the login manager's row would contain the whole session.
+
+App mode exists because a program started from a terminal is that terminal's descendant. On the reference machine ghostty's row was 6.6 GB, of which 2.5 GB was T3 Code and 2.1 GB a slicer. As apps they get their own rows, and ghostty's falls to 1.6 GB. Shells, builds and other command-line programs stay with the terminal, and an app's own headless children stay with the app.
+
+- A process that is connected to the display server becomes a top-level row, whether a terminal or another app started it.
+- It stays under its parent if both run the same executable, so a browser's helpers don't split off.
+- Once an app, a process stays one until it exits or runs another program, so rows don't jump. A child caught between fork and exec still holds its parent's connection, which is why running another program resets it.
+- The status line and the detail pane say what started it, such as "from ghostty › fish".
+
+Known limits: clipboard tools such as `wl-copy` get a row while they run, and so may a terminal editor that uses the X11 clipboard. An app whose helpers connect to the display through a different executable shows as two rows. Flatpak apps, which may use a socket of their own, and Steam games are untested.
+
+cgroups are not used for grouping. T3 Code moves only some of its processes to its own scope, so half of its memory stayed in ghostty's, and it gives each agent another scope. The unit is shown as a fact instead, which still identifies a process whose parent has exited: an `opencode serve` left behind by a finished agent had PPID 1, and only its cgroup tied it to that agent.
+
+The Group control arrives in milestone 4. Until then the table is always in App mode.
+
+Kernel threads are hidden. They were 413 of 686 processes on the reference machine and own no user memory.
+
+### Roll up children
+
+A persistent toggle that applies in App and Parent modes.
+
+| | On (default) | Off |
+|---|---|---|
+| Parent row shows | Total | Self |
+| Sort uses | Total | Self |
+| Expanded parent | Total, with a "self" row as its first child | Self |
+| Collapsed parent | Total | Self, plus a muted "+N hidden, X GB" |
+| Detail pane opens on | Total | Self |
+
+With rollup on, a parent and its children overlap by design. Any footer sum therefore counts top-level rows only.
+
+### Detail pane
+
+- Memory graph: RAM, GPU and Zswap stacked, swap as a separate line, y-axis in GB. A toggle rescales the axis to total system RAM.
+- CPU graph on the same time axis. One crosshair reads both.
+- Ranges: 1 minute, 10 minutes, 6 hours.
+- Self/Total switch, independent of the table setting.
+- Facts: command line, PID, parent, what started it, unit, start time, thread count, GPU buffers marked purgeable. Also the unit's file cache (`file` in `memory.stat`), labelled reclaimable and never added to In RAM.
+- When a process exits, its graph stays open and is marked "exited".
+
+### Settings
+
+Stored in `$XDG_CONFIG_HOME/memscope/config.toml`: grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), sort column, visible columns, theme (system, light, dark), compositor override.
+
+## Data collection
+
+### GPU attribution
+
+1. Find descriptors that point at `/dev/dri/*` and read their `fdinfo`.
+2. Deduplicate by `(drm-pdev, drm-client-id)`. Duplicated descriptors report the same client.
+3. Sum `drm-resident-*` over regions in system RAM (`system`, `gtt`, `stolen`). Regions named `vram*` belong to a discrete card and go in a separate "VRAM" value that is excluded from In RAM.
+4. For the compositor only, subtract `drm-shared-*`. Its shared buffers are windows owned by other apps.
+
+Step 4 prevents gross double-counting: on the reference machine the raw sum was 13.8 GB, against 10.2 GB in `GPUActive`. After subtracting Hyprland's 3.7 GB of shared buffers it was 10.1 GB.
+
+Identify the compositor with `SO_PEERCRED` on the Wayland socket, falling back to the config override. Show any remaining gap to `GPUActive` as "unattributed" in the GPU segment's explanation; do not scale values to hide it.
+
+Matching buffers by dma-buf inode was tested and rejected. Processes close those descriptors after import, so it found 1.0 GB of Ardia's 2.4 GB of shared buffers.
+
+### App detection
+
+1. Ask the kernel for every Unix socket with its name and peer (`NETLINK_SOCK_DIAG`, `UDIAG_SHOW_NAME | UDIAG_SHOW_PEER`).
+2. A connected socket named `wayland-N` or `.X11-unix/XN` is the display server's end. Its peer inode is the app's end.
+3. A process holding a descriptor for one of those inodes is an app. The descriptor scan for DRM clients already reads every link, so it records socket inodes too.
+
+This takes 0.6 ms for 1,400 sockets, needs no privileges, and works with any compositor. It runs with the 10 s descriptor scan, so an app can sit under its launcher for up to 10 s after it starts. If the kernel refuses, App mode shows the same rows as Parent mode.
+
+Rejected signals: a controlling terminal, which apps started from a shell have too; GPU use, which some apps lack and many helpers have; and the compositor's window list, which has no portable interface and misses apps with no window open.
+
+### Zswap attribution
+
+The kernel reports compressed swap per cgroup, not per process. For each cgroup with processes in it:
+
+1. Read `zswap` (compressed) and `zswapped` (original size) from `memory.stat`. If the cgroup has no memory accounting, use the nearest one around it that does.
+2. Subtract the figures of cgroups inside it that have processes, because the kernel's are cumulative.
+3. Give each process `zswap × its Swap ÷ max(zswapped, all its processes' Swap)`.
+
+Dividing by `zswapped` when it is larger leaves out swapped tmpfs files, which belong to no process. The result is exact per cgroup and an estimate per process, because some memory compresses better, so the column carries `~`. Show the remainder in the Zswap segment's explanation.
+
+Checked by pushing 450 MB of a known process out of RAM: it was charged 228 MB, the figure its cgroup reported. About 93% of the pool was traced on the reference machine.
+
+### Sampling tiers
+
+Cost of one sweep over 649 processes, using an unoptimized Python probe that predates the collector:
+
+| Source | CPU time | Policy |
+|---|---|---|
+| `/proc/PID/stat` | 9 ms | every tick, including RSS to detect change |
+| `fdinfo` of known DRM descriptors | 15 ms for 110 descriptors | when the machine's GPU total has moved by 64 MiB, and every 10 s; one descriptor per client |
+| Descriptor scan for DRM clients | 24 ms | new processes; every 10 s where the descriptor count changed; everywhere every 5 minutes |
+| Socket list, for app detection | 0.6 ms | every 10 s |
+| cgroup `memory.stat` | 3 ms for 128 cgroups | when the machine's zswap pool has moved by 64 MiB, and every 10 s |
+| `smaps_rollup` | **205 ms** for 171 readable processes | budgeted |
+
+`smaps_rollup` makes the kernel walk the page tables, so a faster language will not help much. One large process took 15 ms, and the walk can briefly contend with that process's own memory operations. Rules:
+
+- Spend 5 ms per tick on average. A read always finishes once started, and later ticks repay any overspend.
+- Priority: the selected process, then visible rows whose RSS changed by more than 2%, then the longest-unsampled.
+- Between reads, estimate RAM as last PSS plus the RSS change since. The next read replaces the estimate.
+- Refresh the selected process every 10 s, a process whose RSS has moved every 45 s, and one whose RSS is identical every 5 minutes. The queue can add to that.
+
+Sample every 2 s while the window is focused, 5 s while it is visible but unfocused, and 10 s while it is hidden. Returning to a shorter interval samples at once if one is overdue. Graphs mark the lower resolution rather than interpolating.
+
+Wayland does not report that a window is hidden. The compositor stops taking its frames, so a frame `ui` could not hand over means hidden. A hidden window therefore samples at the unfocused rate once or twice before slowing down.
+
+### Identity
+
+Key processes by `(pid, starttime)`. PIDs are reused.
+
+### Permissions
+
+Run as the normal user. Other users' processes deny `smaps_rollup` and `fdinfo`; for those, and for a user's own processes that refuse, use `RssAnon + RssShmem` and `VmSwap` from `/proc/PID/status`, leave GPU blank, and mark values with `~`.
+
+Reading everything needs `CAP_SYS_PTRACE`. If this is added later, put it in a separate collector with no UI and no input beyond a fixed request, installed through NixOS `security.wrappers`. Never grant it to the GUI.
+
+Being started inside a user namespace, such as an AppImage sandbox, also blocks these reads. Detect a high failure rate for the user's own processes and show a banner explaining it.
+
+### History
+
+In-memory ring buffers of 18-byte samples (CPU `u16`; RAM, GPU, zswap and swap `u32` in KiB):
+
+- 10 minutes at the tick rate: 300 samples at 2 s
+- 6 hours of 1-minute averages and peaks
+
+That is about 18 KB per series, or 6 MB for 300 series. Processes with children also record a Total series as it happens. Reconstructing it later would lose children that have exited. Exited processes are dropped after 10 minutes.
+
+## Technology
+
+**Blood, with its `ui` library.** This replaces the original choice of Rust with Slint's software renderer.
+
+- **It is retained-mode and sleeps when idle.** Suits a table where a few numbers change every 2 s.
+- **It only renders on the GPU.** On Linux `ui` draws through wgpu (Vulkan) and has no software path, so the tool adds GPU memory to what it measures. See the budget below.
+- **Both are pre-alpha.** Blood is 0.0.19. `flake.nix` works around [blood#229](https://github.com/anomalyco/blood/issues/229) and builds wgpu-native with its low-memory allocator setting.
+
+### Structure
+
+The main namespaces:
+
+- **`collector`**: no UI dependency. Reads through Blood's `std.sys.Fs` service, so tests run on an in-memory `/proc`. `procfs` holds the pure parsers. Public surface: `Collector.tick(focus, budget) -> Snapshot`, where `Focus` names the selected and visible processes.
+- **`display`**: asks the kernel which sockets belong to the display server's clients. A service, so tests supply their own list.
+- **`tree`**: grouping, rollup, filter and sort, as a pure function from a `Snapshot` to rows.
+- **`sampler`**: runs the collector on one background thread. It takes a `Plan` (interval, visible rows) and returns finished snapshots.
+- **`window`**: the `ui` views, and the choice of interval.
+
+Package with a Nix flake: dev shell, build and desktop entry.
+
+## Resource budget
+
+Release-blocking, measured on the reference laptop (8 cores, 2880×1800 at 1.5 scale, about 650 processes):
+
+| Metric | Limit |
+|---|---|
+| PSS after 1 hour | 100 MB |
+| GPU memory of its own at 1100×700 logical, window buffers included | 150 MB |
+| CPU, visible, 2 s refresh | 3% of one core |
+| CPU, hidden | 1% of one core |
+| Start to first full table | 500 ms |
+
+The milestone 0 spike on fake data, in a headless sway at 1.5 scale, measured:
+
+| Metric | Spike | Limit |
+|---|---|---|
+| PSS after a few seconds | 59–60 MB | 100 MB |
+| GPU, 400×267 logical | 57 MiB | none set |
+| GPU, 1100×700 logical | 77–97 MiB between runs | 150 MB |
+| GPU, 1920×1200 logical | 173 MiB | none set |
+| CPU, visible, 2 s refresh | 0.2–0.25% of one core | 3% |
+| CPU, hidden | 0.1% of one core | 1% |
+
+Window buffers are part of the GPU figures. One-hour PSS and start time are not measured yet.
+
+The app at milestone 2, on about 250 real user processes in the same headless setup at 1100×700:
+
+| Metric | Measured | Limit |
+|---|---|---|
+| PSS after 7 minutes | 41 MB | 100 MB |
+| GPU | 94 MiB | 150 MB |
+| CPU, focused, 2 s | 0.97% of a core: collector 0.83%, UI 0.10% | 3% |
+| CPU, focused, while the kernel is reclaiming 9,000 pages/s | 1.8–2.0%: collector 0.75%, UI 1.0–1.3% | 3% |
+| CPU, unfocused, 5 s | 0.50% | none set |
+| CPU, hidden, 10 s | 0.30–0.35% | 1% |
+| Start to first full table | 160 ms (CPU column at 540 ms) | 500 ms |
+
+Nearly all of it is kernel time. When free memory runs short, the kernel takes back 20 MB of the window's GPU buffers between frames, and restoring them makes a 2 ms refresh cost 10–75 ms. The app cannot prevent the reclaim, only draw less often or hold fewer buffers.
+
+At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s. The one-hour run has not been done.
+
+## Milestones
+
+0. **Renderer spike.** A 300-row `ui` table with bars and one live graph on fake data. Done, inside the budget.
+1. **Collector.** All sources, tiers and GPU attribution, with a `--dump` command that prints one snapshot as JSON. Done, except a unit's `memory.stat`, which moves to milestone 3 with the pane that shows it.
+2. **Table.** System bar, columns, sorting, filter, Parent grouping and rollup. Done, dark theme only.
+2a. **App grouping.** App detection, and App mode as the table's grouping. Done.
+3. **Detail pane.** History, graphs, Self/Total.
+4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake.
+
+## Acceptance checks
+
+- System bar segments sum to `MemTotal` exactly, with Other under 1 GB on the reference machine.
+- Attributed GPU memory is within 5% of `GPUActive` with a browser, terminal and slicer open.
+- For any parent with rollup on, Total equals Self plus the sum of its children's Totals.
+- A process that allocates 1 GB appears within two ticks, and moves from RAM to Swap when it is swapped out.
+- Compressed swap traced to processes is over 90% of `Zswap`.
+- A process that opens 500 MB of GPU buffers shows them under GPU, not RAM.
+- A reused PID starts a new history.
+- An app started from a terminal has its own row, and a build started from the same terminal does not.
+- A browser's helper processes stay in the browser's row.
+- A daemonized child becomes a top-level row, and its unit is still shown.
+- A one-hour run stays inside the resource budget.
+
+## Open questions
+
+1. Is a Kill action wanted in v1? It is the most likely thing to be missed, and is excluded only because it was not requested.
+2. Is history needed while the window is closed? That means a background service and a different budget.
+3. Should it warn when GPU memory keeps growing, as a leak detector? The history already holds the data.

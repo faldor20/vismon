@@ -1,0 +1,518 @@
+/// Turns `/proc` into snapshots of what every process holds in memory. It needs only a file system,
+/// a clock and the list of display clients, so tests run it on an in-memory `/proc`.
+///
+/// Most sources are cheap enough to read every tick. `smaps_rollup` isn't: the kernel walks the
+/// process's page tables for it. Those reads share a time budget, and between them RAM is the last
+/// PSS moved by however much RSS has changed since.
+namespace memscope.collector
+
+/// PIDs get reused, so a process is its PID and when it started.
+@derive(Copy, Eq, std.Hash, std.Json)
+pub struct Key { pub pid: u32, pub start: u64 }
+
+/// The processes to measure first when the budget can't cover them all.
+pub struct Focus {
+    pub selected: Option<Key> = .None
+    pub visible: Vec<Key> = []
+}
+
+/// Sizes are KiB.
+@derive(std.Json)
+pub struct Process {
+    pub key: Key
+    pub ppid: u32
+    pub name: str
+    pub command: str
+    pub unit: str
+    /// The program file it runs, empty when the kernel won't say.
+    pub exe: str
+    /// Connected to the display server at some point since it started running `exe`.
+    pub app: bool
+    pub threads: u32
+    /// Percent of one core since the last tick, absent on a process's first.
+    pub cpu: Option<f64>
+    pub ram: u64
+    pub swap: u64
+    /// RAM holding `swap` in compressed form. An estimate: the kernel only says how much each
+    /// cgroup has.
+    pub zswap: u64
+    /// Absent when the kernel won't say.
+    pub gpu: Option<u64>
+    pub gpu_purgeable: u64
+    pub vram: u64
+    /// `ram` and `swap` leave out shared file pages, because PSS is denied or not read yet.
+    pub partial: bool
+}
+
+/// Where the machine's RAM is, in KiB. `apps` to `other` add up to `total`.
+@derive(Copy, std.Json)
+pub struct System {
+    pub total: u64
+    pub available: u64
+    pub apps: u64
+    pub gpu: u64
+    /// The kernel doesn't report GPU memory, so `gpu` is the sum over processes.
+    pub gpu_estimated: bool
+    pub kernel: u64
+    pub zswap: u64
+    pub cache: u64
+    pub free: u64
+    pub other: u64
+    pub swap_total: u64
+    pub swap_free: u64
+    /// How much of the used swap is held compressed, in the `zswap` part of RAM.
+    pub swap_compressed: u64
+    /// The most that can be on the swap device. The rest of the used swap is compressed, back in
+    /// RAM with its slot kept, or all zeros and stored nowhere.
+    pub swap_on_disk: u64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub system: System
+    /// GPU memory traced to a process.
+    pub gpu_attributed: u64
+    /// Compressed swap traced to a process.
+    pub zswap_attributed: u64
+    /// Most of the user's own processes refuse to be read, which means memscope itself runs in a
+    /// user namespace such as an AppImage's.
+    pub sandboxed: bool
+    /// The Wayland compositor's PID.
+    pub compositor: Option<u32>
+    pub processes: Vec<Process>
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How often to look for new apps, and for DRM descriptors and sockets in processes whose descriptor
+/// count has changed.
+const RESCAN_NS: u64 = 10 * SECOND
+/// How often to look in all of them, and to reread what a process seldom changes.
+const FULL_RESCAN_NS: u64 = 300 * SECOND
+/// How long a PSS stands for the selected process, for one whose RSS has moved, and for one whose
+/// RSS hasn't: identical RSS nearly always means identical memory.
+const PSS_SELECTED_NS: u64 = 10 * SECOND
+const PSS_MOVED_NS: u64 = 45 * SECOND
+const PSS_STILL_NS: u64 = 300 * SECOND
+/// The change in the machine's GPU memory or compressed swap that can't wait for the next rescan.
+const BIG_CHANGE_KIB: u64 = 64 * 1024
+/// USER_HZ, and the page size on every machine memscope targets.
+const TICKS_PER_SECOND: u64 = 100
+const PAGE_KIB: u64 = 4
+
+@derive(Copy)
+priv struct Pss { ram: u64, swap: u64, rss: u64 }
+
+@derive(Copy)
+priv struct Attempt { at: u64, rss: u64 }
+
+@derive(Copy)
+priv struct Gpu { ram: u64 = 0, purgeable: u64 = 0, vram: u64 = 0 }
+
+priv struct Tracked {
+    key: Key
+    comm: str
+    ppid: u32
+    threads: u32
+    cpu_ticks: u64
+    cpu: Option<f64> = .None
+    rss: u64
+    own: bool = false
+    name: str = ""
+    command: str = ""
+    unit: str = ""
+    exe: str = ""
+    app: bool = false
+    /// Inodes of its open sockets.
+    sockets: Vec<u64> = []
+    cgroup: str = ""
+    zswap: u64 = 0
+    /// How many descriptors were open at the last look for DRM ones (0 before Linux 6.2).
+    fd_count: Option<u64> = .None
+    /// Seen by a rescan since it started. systemd can move a new process to its own unit.
+    settled: bool = false
+    /// `fdinfo` paths, one for each DRM client; absent when the descriptors can't be listed.
+    gpu_paths: Option<Vec<str>> = .None
+    gpu: Gpu = Gpu {}
+    pss: Option<Pss> = .None
+    tried: Option<Attempt> = .None
+    denied: bool = false
+    /// The stand-in for a missing PSS, from `status`.
+    rough: Option<Pss> = .None
+}
+
+pub struct Collector {
+    priv known: Map<u32, Tracked> = Map.new()
+    /// Skipped until the next rescan: they own no user memory and are most of `/proc`.
+    priv kernel_threads: Set<u32> = Set.new()
+    /// The compositor's shared buffers are other programs' windows, so it isn't charged for them.
+    priv compositor: Option<u32>
+    priv uid: u64
+    priv ticked_at: Option<u64> = .None
+    priv scanned_at: Option<u64> = .None
+    priv full_scan_at: Option<u64> = .None
+    /// The machine's GPU memory when every client was last read.
+    priv gpu_total: Option<u64> = .None
+    /// The machine's compressed swap when it was last shared out.
+    priv zswap_total: u64 = 0
+    /// Time PSS reads took beyond their budget, repaid by later ticks. One read can take 15 ms.
+    priv pss_debt_ns: u64 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Collector.open(compositor: Option<u32>) -> Collector needs { std.sys.Fs } {
+    let c = Collector { compositor, uid: 0 }
+    if load("/proc/self/status", mut c.buf) is .Read { c.uid = memscope.procfs.count(c.buf, b"Uid") }
+    move c
+}
+
+/// The process serving the Wayland socket this session uses.
+pub fn find_compositor() -> Option<u32> needs { std.sys.Env, std.sys.Unix, std.sys.Fs } {
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? return .None
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    try {
+        let fd = std.sys.Unix.connect(std.path.join(dir, display))?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Unix.peer(fd)?.pid() is .Some(pid) { .Some(pid.to_u32()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+@derive(Copy, Eq)
+priv enum Load { Read, Denied, Gone }
+
+/// Replaces `buf` with the file at `path`. A process can exit between any two reads, so `Gone` is
+/// ordinary.
+priv fn load(path: str, mut buf: std.bytes.Bytes) -> Load needs { std.sys.Fs } {
+    buf.clear()
+    try { std.sys.Fs.read_into(path, mut buf)?; .Read } catch {
+        std.sys.IoError { kind, .. } => if kind is .Denied { .Denied } else { .Gone }
+    }
+}
+
+/// Reads one snapshot. `budget` is the average time a tick may spend on PSS; whatever it leaves out
+/// is estimated.
+pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration) -> Snapshot needs { std.sys.Fs, std.sys.Clock, memscope.display.Display } {
+    let now = std.sys.Clock.now()
+    let full = due(c.full_scan_at, now, FULL_RESCAN_NS)
+    let scan: Scan = if full { .Full } else if due(c.scanned_at, now, RESCAN_NS) { .Changed } else { .New }
+    if full { c.full_scan_at = .Some(now); c.kernel_threads = Set.new() }
+    if !(scan is .New) { c.scanned_at = .Some(now) }
+    let rescanned = !(scan is .New)
+    let procs = c.sweep(now, scan)
+    if rescanned {
+        let clients = memscope.display.Display.clients()
+        for p in mut procs { for s in p.sockets { if clients.contains(s) { p.app = true } } }
+    }
+    c.ticked_at = .Some(now)
+    if c.gpu_moved(rescanned) { c.measure_gpu(mut procs) }
+    let attributed: u64 = 0
+    for p in procs { attributed += p.gpu.ram }
+    c.measure_pss(mut procs, focus, now, budget)
+    for p in mut procs { if p.pss.is_none() { c.measure_rough(mut p) } }
+
+    let _ = load("/proc/vmstat", mut c.buf)
+    let written = memscope.procfs.counter(c.buf, b"pswpout") * PAGE_KIB
+    let _ = load("/proc/meminfo", mut c.buf)
+    let machine = system(c.buf, attributed, written)
+    if rescanned || apart(machine.zswap, c.zswap_total) >= BIG_CHANGE_KIB {
+        c.zswap_total = machine.zswap
+        c.measure_zswap(mut procs)
+    }
+    let processes = [p.report() for p in procs]
+    let zswap_attributed: u64 = 0
+    for p in processes { zswap_attributed += p.zswap }
+    let own: u64 = 0
+    let refused: u64 = 0
+    for p in procs {
+        if p.own && p.tried.is_some() { own += 1; if p.denied { refused += 1 } }
+    }
+    let snap = Snapshot {
+        system: machine
+        gpu_attributed: attributed
+        zswap_attributed
+        sandboxed: refused * 2 > own
+        compositor: c.compositor
+        processes
+    }
+    c.known.clear()
+    for p in move procs { c.known.insert(p.key.pid, move p) }
+    move snap
+}
+
+/// Which processes' descriptors to look through.
+@derive(Copy, Eq)
+priv enum Scan { New, Changed, Full }
+
+priv fn due(last: Option<u64>, now: u64, every: u64) -> bool { if last is .Some(at) { now - at >= every } else { true } }
+
+/// Every live user process, with what's cheap to read brought up to date.
+priv fn Collector.sweep(mut c: Collector, now: u64, scan: Scan) -> Vec<Tracked> needs { std.sys.Fs } {
+    let out: Vec<Tracked> = []
+    let entries = std.sys.Fs.list("/proc") ?? []
+    for e in entries {
+        let pid = (std.num.parse_u64(e.name) ?? continue).to_u32()
+        if c.kernel_threads.contains(pid) { continue }
+        if !(load("/proc/$pid/stat", mut c.buf) is .Read) { continue }
+        let st = memscope.procfs.stat(c.buf) ?? continue
+        if st.kernel_thread { c.kernel_threads.insert(pid); continue }
+
+        let key = Key { pid, start: st.start }
+        let before = c.known.remove(pid)
+        let fresh = Tracked { key, comm: "", ppid: 0, threads: 0, cpu_ticks: 0, rss: 0 }
+        let p = if move before is .Some(old) { if old.key == key { move old } else { move fresh } } else { move fresh }
+        let is_new = p.comm.is_empty()
+        if !is_new && c.ticked_at is .Some(last) && now > last {
+            let spent = st.cpu_ticks.to_f64() / TICKS_PER_SECOND.to_f64() - p.cpu_ticks.to_f64() / TICKS_PER_SECOND.to_f64()
+            p.cpu = .Some(spent * 100.0 * SECOND.to_f64() / (now - last).to_f64())
+        }
+        p.ppid = st.ppid
+        p.threads = st.threads
+        p.cpu_ticks = st.cpu_ticks
+        p.rss = st.rss_pages * PAGE_KIB
+        // A new process can be caught between fork and exec, still wearing its parent's name.
+        let settling = !is_new && !p.settled && !(scan is .New)
+        if is_new || settling || scan is .Full || p.comm != st.comm { c.identify(mut p, st.comm) }
+        if settling { p.settled = true }
+        if p.fd_count.is_none() || !(scan is .New) { c.scan_descriptors(mut p, scan) }
+        out.push(move p)
+    }
+    move out
+}
+
+priv fn Collector.identify(mut c: Collector, mut p: Tracked, comm: str) needs { std.sys.Fs } {
+    let pid = p.key.pid
+    p.comm = comm.clone()
+    if load("/proc/$pid/status", mut c.buf) is .Read { p.own = memscope.procfs.count(c.buf, b"Uid") == c.uid }
+    let _ = load("/proc/$pid/cmdline", mut c.buf)
+    p.name = memscope.procfs.display_name(c.buf, comm)
+    p.command = memscope.procfs.command(c.buf)
+    let _ = load("/proc/$pid/cgroup", mut c.buf)
+    p.unit = memscope.procfs.unit(c.buf)
+    p.cgroup = memscope.procfs.cgroup(c.buf)
+    // An updated program's old file is marked, but it's still the same program.
+    let target = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+    let exe = (target.strip_suffix(" (deleted)") ?? target).clone()
+    if exe != p.exe {
+        // A child holds its parent's connections until it execs.
+        p.app = false
+        p.fd_count = .None
+        p.exe = move exe
+    }
+}
+
+/// Finds the process's sockets, and one descriptor for each DRM client it has open.
+priv fn Collector.scan_descriptors(mut c: Collector, mut p: Tracked, scan: Scan) needs { std.sys.Fs } {
+    let pid = p.key.pid
+    let count = if (try std.sys.Fs.stat("/proc/$pid/fd")).ok() is .Some(st) { st.len } else { 0 }
+    if scan is .Changed && p.fd_count == .Some(count) { return () }
+    p.fd_count = .Some(count)
+    p.gpu_paths = .None
+    p.sockets.clear()
+    let paths: Vec<str> = []
+    let seen: Vec<str> = []
+    let entries = std.sys.Fs.list("/proc/$pid/fd") ?? return ()
+    let followed: u64 = 0
+    for e in entries {
+        let target = std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") ?? continue
+        followed += 1
+        if memscope.procfs.socket(target) is .Some(inode) { p.sockets.push(inode); continue }
+        if !target.starts_with("/dev/dri/") { continue }
+        let path = "/proc/$pid/fdinfo/${e.name}"
+        if !(load(path, mut c.buf) is .Read) { continue }
+        let client = memscope.procfs.gpu_client(c.buf) ?? continue
+        if seen.contains(client.id) { continue }
+        seen.push(client.id.clone())
+        paths.push(move path)
+    }
+    // Some processes let their descriptors be listed but not followed, so their GPU use is unknown.
+    if followed > 0 || entries.is_empty() { p.gpu_paths = .Some(move paths) }
+}
+
+/// Whether GPU memory has changed since every client was last read. Reading them all walks each
+/// one's buffers in the kernel, and the total in `meminfo` moves with any of them.
+priv fn Collector.gpu_moved(mut c: Collector, rescanned: bool) -> bool needs { std.sys.Fs } {
+    let _ = load("/proc/meminfo", mut c.buf)
+    let total = memscope.procfs.size(c.buf, b"GPUActive") + memscope.procfs.size(c.buf, b"GPUReclaim")
+    let still = c.gpu_total is .Some(last) && total != 0 && apart(total, last) < BIG_CHANGE_KIB
+    if still && !rescanned { return false }
+    c.gpu_total = .Some(total)
+    true
+}
+
+/// What each of `p`'s DRM descriptors reports, looking for them again if one has been closed or
+/// reused, since a duplicate may still hold its client.
+priv fn Collector.gpu_clients(mut c: Collector, mut p: Tracked) -> Vec<memscope.procfs.GpuClient> needs { std.sys.Fs } {
+    for retry in [false, true] {
+        let paths = p.gpu_paths.clone() ?? return []
+        let out: Vec<memscope.procfs.GpuClient> = []
+        for path in paths {
+            // A failed read leaves `buf` empty, which parses as no client.
+            let _ = load(path, mut c.buf)
+            if memscope.procfs.gpu_client(c.buf) is .Some(g) { out.push(move g) }
+        }
+        if retry || out.len() == paths.len() { return move out }
+        c.scan_descriptors(mut p, .Full)
+    }
+    []
+}
+
+/// Charges every GPU client to one process. A client that two processes hold open goes to the
+/// older, which is the one that opened it.
+priv fn Collector.measure_gpu(mut c: Collector, mut procs: Vec<Tracked>) needs { std.sys.Fs } {
+    let order: Vec<(u64, u64)> = [(procs[i].key.start, i) for i in 0..procs.len()]
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let charged: Set<str> = Set.new()
+    for o in order {
+        let i = o.1
+        let is_compositor = c.compositor == .Some(procs[i].key.pid)
+        let sum = Gpu {}
+        for g in c.gpu_clients(mut procs[i]) {
+            if !charged.insert(g.id.clone()) { continue }
+            sum.ram += if is_compositor { g.resident - std.num.min(g.shared, g.resident) } else { g.resident }
+            sum.purgeable += g.purgeable
+            sum.vram += g.vram
+        }
+        procs[i].gpu = sum
+    }
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A change of over 2%, ignoring ones too small to see.
+priv fn differs(a: u64, b: u64) -> bool { apart(a, b) >= 1024 && apart(a, b) * 50 > b }
+
+/// Reads PSS in order of need until `budget` runs out: the selected process, then visible ones that
+/// changed, then whichever has waited longest.
+priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: Focus, now: u64, budget: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } {
+    let queue: Vec<(u64, u64, u64)> = []
+    for i in 0..procs.len() {
+        let key = procs[i].key
+        let last = procs[i].tried
+        let changed = last is .Some(t) && differs(procs[i].rss, t.rss)
+        let moved = last is .Some(t) && procs[i].rss != t.rss
+        let at = if last is .Some(t) { t.at } else { 0 }
+        let selected = focus.selected == .Some(key)
+        let lasts = if selected { PSS_SELECTED_NS } else if moved { PSS_MOVED_NS } else { PSS_STILL_NS }
+        if last.is_some() && !changed && now - at < lasts { continue }
+        let rank: u64 = if selected { 0 } else if changed && focus.visible.contains(key) { 1 } else { 2 }
+        queue.push((rank, at, i))
+    }
+    queue.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let began = std.sys.Clock.now()
+    let limit = budget.ns.to_u64()
+    for q in queue {
+        if c.pss_debt_ns + (std.sys.Clock.now() - began) >= limit { break }
+        let i = q.2
+        let rss = procs[i].rss
+        let pid = procs[i].key.pid
+        let got = load("/proc/$pid/smaps_rollup", mut c.buf)
+        procs[i].tried = .Some(Attempt { at: now, rss })
+        procs[i].denied = got is .Denied
+        procs[i].pss = if got is .Read {
+            .Some(Pss { ram: memscope.procfs.size(c.buf, b"Pss"), swap: memscope.procfs.size(c.buf, b"SwapPss"), rss })
+        } else { .None }
+    }
+    let owed = c.pss_debt_ns + (std.sys.Clock.now() - began)
+    c.pss_debt_ns = if owed > limit { owed - limit } else { 0 }
+}
+
+priv fn Collector.measure_rough(mut c: Collector, mut p: Tracked) needs { std.sys.Fs } {
+    if p.rough is .Some(r) && r.rss == p.rss { return () }
+    let pid = p.key.pid
+    if !(load("/proc/$pid/status", mut c.buf) is .Read) { return () }
+    let ram = memscope.procfs.size(c.buf, b"RssAnon") + memscope.procfs.size(c.buf, b"RssShmem")
+    p.rough = .Some(Pss { ram, swap: memscope.procfs.size(c.buf, b"VmSwap"), rss: p.rss })
+}
+
+/// A cgroup with processes in it. `pool` is the RAM its compressed swap takes, and `held` what that
+/// was before compression. The kernel's figures include any cgroups inside.
+priv struct Group { path: str, pool: u64, held: u64, swap: u64 = 0 }
+
+/// Shares each cgroup's compressed swap among its processes by how much swap each has.
+priv fn Collector.measure_zswap(mut c: Collector, mut procs: Vec<Tracked>) needs { std.sys.Fs } {
+    let groups: Vec<Group> = []
+    // Every path looked at, with the innermost group at or around it.
+    let at: Map<str, Option<u64>> = Map.new()
+    for p in procs {
+        if c.group_of(p.cgroup, mut groups, mut at) is .Some(n) { groups[n].swap += p.measured().swap }
+    }
+    let own: Vec<(u64, u64)> = [(g.pool, g.held) for g in groups]
+    for g in groups {
+        // Its figures are also in the nearest group around it, so they come out of that one.
+        let around = parent(g.path)
+        while !around.is_empty() && !((at.get_cloned(around) ?? .None) is .Some(_)) { around = parent(around) }
+        if (at.get_cloned(around) ?? .None) is .Some(k) { own[k] = (own[k].0.saturating_sub(g.pool), own[k].1.saturating_sub(g.held)) }
+    }
+    for p in mut procs {
+        p.zswap = 0
+        if (at.get_cloned(p.cgroup) ?? .None) is .Some(n) {
+            // Swap can be more than what's held, as zeros are never stored, or less, as a cgroup
+            // is also charged for swapped files in tmpfs and those aren't any process's.
+            let whole = std.num.max(own[n].1, groups[n].swap)
+            if whole > 0 { p.zswap = p.measured().swap * own[n].0 / whole }
+        }
+    }
+}
+
+/// The innermost cgroup at or around `path` that accounts for memory, as an index into `groups`.
+priv fn Collector.group_of(mut c: Collector, path: str, mut groups: Vec<Group>, mut at: Map<str, Option<u64>>) -> Option<u64> needs { std.sys.Fs } {
+    if path.len() < 2 { return .None }
+    if at.get_cloned(path) is .Some(known) { return known }
+    let found: Option<u64> = if load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read {
+        let pool = memscope.procfs.counter(c.buf, b"zswap") / 1024
+        let held = memscope.procfs.counter(c.buf, b"zswapped") / 1024
+        groups.push(Group { path: path.clone(), pool, held })
+        .Some(groups.len() - 1)
+    } else { c.group_of(parent(path), mut groups, mut at) }
+    at.insert(path.clone(), found)
+    found
+}
+
+priv fn parent(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
+
+priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss } }
+
+priv fn Tracked.report(p: Tracked) -> Process {
+    let m = p.measured()
+    // RSS can fall by more than the last PSS when the pages that went were shared.
+    let up = m.ram + p.rss
+    Process {
+        key: p.key, ppid: p.ppid, threads: p.threads, cpu: p.cpu
+        name: p.name.clone(), command: p.command.clone(), unit: p.unit.clone(), exe: p.exe.clone(), app: p.app
+        ram: if up > m.rss { up - m.rss } else { 0 }
+        swap: m.swap
+        // `swap` can have fallen since the pool was shared out.
+        zswap: std.num.min(p.zswap, m.swap)
+        gpu: if p.gpu_paths.is_some() { .Some(p.gpu.ram) } else { .None }
+        gpu_purgeable: p.gpu.purgeable
+        vram: p.gpu.vram
+        partial: p.pss.is_none()
+    }
+}
+
+/// `swap_written` is everything ever written to the swap device. Until zswap fills up it stays 0.
+priv fn system(meminfo: [u8], gpu_attributed: u64, swap_written: u64) -> System {
+    let total = memscope.procfs.size(meminfo, b"MemTotal")
+    let gpu_estimated = memscope.procfs.value(meminfo, b"GPUActive").is_empty()
+    let swap_total = memscope.procfs.size(meminfo, b"SwapTotal")
+    let swap_free = memscope.procfs.size(meminfo, b"SwapFree")
+    let swap_compressed = memscope.procfs.size(meminfo, b"Zswapped")
+    let in_ram = swap_compressed + memscope.procfs.size(meminfo, b"SwapCached")
+    let s = System {
+        total
+        available: memscope.procfs.size(meminfo, b"MemAvailable")
+        apps: memscope.procfs.size(meminfo, b"AnonPages") + memscope.procfs.size(meminfo, b"Shmem")
+        gpu: if gpu_estimated { gpu_attributed } else { memscope.procfs.size(meminfo, b"GPUActive") + memscope.procfs.size(meminfo, b"GPUReclaim") }
+        gpu_estimated
+        kernel: memscope.procfs.size(meminfo, b"Slab") + memscope.procfs.size(meminfo, b"PageTables") + memscope.procfs.size(meminfo, b"KernelStack")
+        zswap: memscope.procfs.size(meminfo, b"Zswap")
+        cache: memscope.procfs.size(meminfo, b"Active(file)") + memscope.procfs.size(meminfo, b"Inactive(file)")
+        free: memscope.procfs.size(meminfo, b"MemFree")
+        other: 0
+        swap_total
+        swap_free
+        swap_compressed
+        swap_on_disk: std.num.min((swap_total - swap_free).saturating_sub(in_ram), swap_written)
+    }
+    let named = s.apps + s.gpu + s.kernel + s.zswap + s.cache + s.free
+    System { other: if total > named { total - named } else { 0 }, ..s }
+}

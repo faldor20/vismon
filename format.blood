@@ -1,0 +1,24 @@
+/// Numbers as the window writes them.
+namespace memscope.format
+
+const MIB: u64 = 1024
+const GIB: u64 = 1024 * 1024
+
+/// A size in KiB, as `6.7 G` or `120 M`.
+pub fn size(kib: u64) -> str {
+    if kib == 0 { return "0" }
+    if kib < MIB { return "<1 M" }
+    // 1023.5 MiB would otherwise round to "1024 M".
+    if kib < GIB - MIB / 2 { return "${(kib + MIB / 2) / MIB} M" }
+    "${gib(kib)} G"
+}
+
+/// Like `size`, marked with `~` when `partial`, unless it's too small for that to matter.
+pub fn estimate(kib: u64, partial: bool) -> str { if partial && kib >= MIB { "~${size(kib)}" } else { size(kib) } }
+
+pub fn gib(kib: u64) -> str { std.text.fmt_f64_fixed(kib.to_f64() / GIB.to_f64(), 1) }
+
+pub fn percent(x: f64) -> str {
+    if x > 0.0 && x < 0.95 { return "${std.text.fmt_f64_fixed(x, 1)}%" }
+    "${std.text.fmt_f64_fixed(x, 0)}%"
+}

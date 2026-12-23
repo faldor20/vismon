@@ -1,0 +1,138 @@
+namespace memscope.tree
+
+priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None }
+
+priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> memscope.collector.Snapshot {
+    let processes: Vec<memscope.collector.Process> = []
+    for f in fakes {
+        processes.push(memscope.collector.Process {
+            key: memscope.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
+            ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, threads: 1
+            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none()
+        })
+    }
+    memscope.collector.Snapshot {
+        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor, processes
+    }
+}
+
+/// Rows as text: indent, PID, `*` for a self row, `-` when dimmed, and In RAM.
+priv fn picture(rows: Vec<Row>) -> str {
+    let out = ""
+    for r in rows {
+        for _ in 0..r.depth { out.push(".") }
+        out.push("${r.key.pid}${if r.is_self { "*" } else { "" }}${if r.dimmed { "-" } else { "" }}=${r.usage.in_ram()} ")
+    }
+    move out
+}
+
+priv fn see(s: memscope.collector.Snapshot, c: Choice) -> str {
+    let order = Order {}
+    picture(rows(s, c, mut order, false))
+}
+
+priv fn open_all(s: memscope.collector.Snapshot) -> Set<memscope.collector.Key> {
+    let out: Set<memscope.collector.Key> = Set.new()
+    for p in s.processes { out.insert(p.key) }
+    move out
+}
+
+priv fn family() -> memscope.collector.Snapshot {
+    snap([Fake { pid: 10, ram: 100 }, Fake { pid: 11, ppid: 10, ram: 20, gpu: .Some(300) }, Fake { pid: 12, ppid: 11, ram: 5 }, Fake { pid: 13, ppid: 10, ram: 50 }, Fake { pid: 20, ram: 200 }], .None)
+}
+
+test "a collapsed parent shows its total, and expanding lists its own share first" {
+    let s = family()
+    assert see(s, Choice {}) == "10=475 20=200 "
+    assert see(s, Choice { expanded: open_all(s) }) == "10=475 .10*=100 .11=325 ..11*=320 ..12=5 .13=50 20=200 "
+}
+
+test "with rollup off a parent shows only itself and says what it hides" {
+    let s = family()
+    assert see(s, Choice { rollup: false }) == "20=200 10=100 "
+    assert see(s, Choice { rollup: false, expanded: open_all(s) }) == "20=200 10=100 .11=320 ..12=5 .13=50 "
+    let order = Order {}
+    let r = rows(s, Choice { rollup: false }, mut order, false)
+    assert r[1].below == 3
+    assert r[1].hidden == .Some(375)
+    assert r[0].hidden.is_none()
+}
+
+test "session starters keep their children at the top level" {
+    let s = snap([
+        Fake { pid: 1, ppid: 0, name: "systemd" }, Fake { pid: 5, name: "systemd", command: "systemd --user" }, Fake { pid: 6, ppid: 5 }
+        Fake { pid: 7, name: "ly" }, Fake { pid: 8, ppid: 7, name: "Hyprland" }, Fake { pid: 9, ppid: 8 }, Fake { pid: 10, ppid: 9 }
+    ], .Some(8))
+    assert see(s, Choice { sort: .Name, descending: false, expanded: open_all(s) }) == "6=100 9=200 .9*=100 .10=100 8=100 7=100 1=100 5=100 "
+}
+
+test "an app leaves whatever started it, unless that is the same program" {
+    let s = snap([
+        Fake { pid: 10, name: "term", exe: "/term", app: true }, Fake { pid: 11, ppid: 10, name: "fish", exe: "/fish" }, Fake { pid: 12, ppid: 11, name: "make", exe: "/make" }
+        Fake { pid: 20, ppid: 11, name: "web", exe: "/web", app: true, ram: 500 }, Fake { pid: 21, ppid: 20, exe: "/web", app: true }, Fake { pid: 22, ppid: 20, exe: "/helper" }
+        Fake { pid: 30, ppid: 22, exe: "", app: true, ram: 50 }
+    ], .None)
+    assert see(s, Choice { expanded: open_all(s) }) == "20=700 .20*=500 .21=100 .22=100 10=300 .10*=100 .11=200 ..11*=100 ..12=100 30=50 "
+    assert origin(s, 3) == "term › fish"
+    assert origin(s, 6) == "web › app"
+    for i in [0u64, 1, 2, 4, 5] { assert origin(s, i) == "" }
+}
+
+test "a reused PID doesn't adopt an older process" {
+    let s = snap([Fake { pid: 10, start: 500 }, Fake { pid: 11, ppid: 10, start: 400 }, Fake { pid: 12, ppid: 12 }], .None)
+    assert see(s, Choice {}) == "10=100 11=100 12=100 "
+}
+
+test "the filter keeps dimmed ancestors, and matches names, commands and exact PIDs" {
+    let s = snap([Fake { pid: 10 }, Fake { pid: 11, ppid: 10, name: "Chrome" }, Fake { pid: 12, ppid: 10 }, Fake { pid: 110, command: "run --CHROME" }], .None)
+    assert see(s, Choice { filter: " chrome" }) == "10-=300 .11=100 110=100 "
+    assert see(s, Choice { filter: "11" }) == "10-=300 .11=100 "
+    assert see(s, Choice { filter: "nothing" }) == ""
+}
+
+test "sums skip what's unknown and carry the partial mark" {
+    let s = snap([Fake { pid: 10, gpu: .None, cpu: .None }, Fake { pid: 11, ppid: 10, gpu: .Some(7), cpu: .Some(2.5), swap: 3, zswap: 1 }, Fake { pid: 20, gpu: .None, ram: 1 }], .None)
+    let order = Order {}
+    let r = rows(s, Choice {}, mut order, false)
+    assert r[0].usage.gpu == .Some(7)
+    assert r[0].usage.cpu == .Some(2.5)
+    assert r[0].usage.swap == 3 && r[0].usage.zswap == 1 && r[0].usage.in_ram() == 208
+    assert r[0].usage.partial
+    assert r[1].usage.gpu.is_none()
+}
+
+priv fn ten_first(s: memscope.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }
+
+test "sorting by each column goes both ways" {
+    let s = snap([Fake { pid: 10, name: "b", ram: 1, swap: 9, cpu: .Some(1.0), gpu: .Some(50) }, Fake { pid: 11, name: "A", ram: 2, swap: 8, cpu: .Some(3.0), gpu: .Some(40) }], .None)
+    assert ten_first(s, .Swap, true)
+    assert !ten_first(s, .Swap, false)
+    assert !ten_first(s, .Cpu, true)
+    assert !ten_first(s, .Ram, true)
+    assert ten_first(s, .Gpu, true)
+    assert ten_first(s, .InRam, true)
+    assert !ten_first(s, .Name, false)
+}
+
+test "a held order survives new values, and new processes join at the end" {
+    let order = Order {}
+    let c = Choice {}
+    let _ = rows(snap([Fake { pid: 10, ram: 300 }, Fake { pid: 11, ram: 200 }], .None), c, mut order, false)
+    let later = snap([Fake { pid: 10, ram: 1 }, Fake { pid: 11, ram: 200 }, Fake { pid: 12, ram: 900 }], .None)
+    assert picture(rows(later, c, mut order, true)) == "10=1 11=200 12=900 "
+    assert picture(rows(later, c, mut order, false)) == "12=900 11=200 10=1 "
+}
+
+test "sizes and percentages read well at the unit boundaries" {
+    assert memscope.format.size(0) == "0"
+    assert memscope.format.size(500) == "<1 M"
+    assert memscope.format.size(120 * 1024) == "120 M"
+    assert memscope.format.size(1024 * 1024 - 100) == "1.0 G"
+    assert memscope.format.size(7_025_459) == "6.7 G"
+    assert memscope.format.estimate(120 * 1024, true) == "~120 M"
+    assert memscope.format.estimate(500, true) == "<1 M"
+    assert memscope.format.percent(0.0) == "0%"
+    assert memscope.format.percent(0.42) == "0.4%"
+    assert memscope.format.percent(104.6) == "105%"
+}

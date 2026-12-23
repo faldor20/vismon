@@ -1,0 +1,365 @@
+namespace memscope.collector
+
+/// A process to put in the in-memory `/proc`. Sizes are KiB.
+priv struct Fake {
+    pid: u32
+    ppid: u32 = 1
+    start: u64 = 100
+    comm: str = "app"
+    ticks: u64 = 0
+    rss: u64 = 4000
+    pss: u64 = 3000
+    swap: u64 = 0
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn spawn(p: Fake) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/proc/${p.pid}"
+    std.sys.Fs.make_dir_all("$dir/fd")?
+    std.sys.Fs.make_dir_all("$dir/fdinfo")?
+    put("$dir/stat", "${p.pid} (${p.comm}) S ${p.ppid} 1 1 0 -1 0 0 0 0 0 ${p.ticks} 0 0 0 20 0 3 0 ${p.start} 9999 ${p.rss / 4} 1")?
+    put("$dir/status", "Uid:\t1000\t1000\t1000\t1000\nVmSwap:\t70 kB\nRssAnon:\t2000 kB\nRssShmem:\t500 kB\n")?
+    put("$dir/cmdline", "/bin/${p.comm}\0")?
+    put("$dir/cgroup", "0::/user.slice/${p.comm}.scope\n")?
+    put("$dir/smaps_rollup", "Rss: ${p.rss} kB\nPss: ${p.pss} kB\nSwapPss: ${p.swap} kB\n")?
+}
+
+priv fn open_gpu(pid: u32, fd: u32, client: u32, resident: u64, shared: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("/proc/$pid/fd/$fd")? { std.sys.Fs.symlink("/dev/dri/renderD128", "/proc/$pid/fd/$fd")? }
+    put("/proc/$pid/fdinfo/$fd", "drm-client-id:\t$client\ndrm-pdev:\t0\ndrm-resident-gtt:\t$resident KiB\ndrm-shared-gtt:\t$shared KiB\n")?
+}
+
+priv fn machine() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    put("/proc/self/status", "Uid:\t1000\t1000\n")?
+    put("/proc/meminfo", "MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 300 kB\nAnonPages: 200 kB\nShmem: 50 kB\nSlab: 40 kB\nPageTables: 5 kB\nKernelStack: 5 kB\nZswap: 30 kB\nActive(file): 60 kB\nInactive(file): 40 kB\nGPUActive: 300 kB\nGPUReclaim: 20 kB\nSwapTotal: 500 kB\nSwapFree: 400 kB\n")?
+}
+
+priv fn tick(mut c: Collector) -> Snapshot needs { std.sys.Fs, std.sys.Clock, memscope.display.Display } { c.tick(Focus {}, std.time.millis(1000)) }
+
+priv fn find(s: Snapshot, pid: u32) -> Process {
+    for p in s.processes { if p.key.pid == pid { return p.clone() } }
+    assert false
+    s.processes[0].clone()
+}
+
+/// Reads the display clients from a file, one inode a line, so a test can change them.
+priv layer Clients: memscope.display.Display needs { std.sys.Fs } {
+    fn clients() -> Set<u64> {
+        let out: Set<u64> = Set.new()
+        for line in (std.sys.Fs.read_text("/clients") ?? "").split("\n") { out.insert(std.num.parse_u64(line) ?? continue) }
+        move out
+    }
+}
+
+/// A kernel that treats the reader as sandboxed: descriptors can be listed, but not followed.
+priv layer Sandbox: std.sys.Fs needs { std.sys.Fs } {
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if path.ends_with("smaps_rollup") { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    ..
+}
+
+test "a snapshot reports a process's memory, name and unit, and skips kernel threads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, swap: 9 })?
+        std.sys.Fs.make_dir_all("/proc/2")?
+        put("/proc/2/stat", "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 1")?
+        let c = Collector.open(.None)
+        let s = tick(mut c)
+        assert s.processes.len() == 1
+        let p = find(s, 10)
+        assert p.name == "app" && p.unit == "app.scope" && p.threads == 3 && p.ppid == 1
+        assert p.ram == 3000 && p.swap == 9 && !p.partial && p.cpu.is_none()
+        assert p.gpu == .Some(0)
+    }
+}
+
+test "system segments add up to the total" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        let c = Collector.open(.None)
+        let m = tick(mut c).system
+        assert m.gpu == 320 && !m.gpu_estimated && m.other == 150
+        assert m.apps + m.gpu + m.kernel + m.zswap + m.cache + m.free + m.other == m.total
+    }
+}
+
+test "used swap is on disk only as far as it isn't in RAM and has been written" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        // Of 100 kB used, 60 is compressed and 10 is back in RAM.
+        put("/proc/meminfo", "MemTotal: 1000 kB\nSwapTotal: 500 kB\nSwapFree: 400 kB\nZswapped: 60 kB\nSwapCached: 10 kB\n")?
+        let c = Collector.open(.None)
+        put("/proc/vmstat", "pswpin 9\npswpout 0\n")?
+        assert tick(mut c).system.swap_on_disk == 0
+        put("/proc/vmstat", "pswpin 9\npswpout 1000\n")?
+        let m = tick(mut c).system
+        assert m.swap_on_disk == 30 && m.swap_compressed == 60
+    }
+}
+
+/// Puts process `pid` in the cgroup at `path`.
+priv fn join(pid: u32, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { put("/proc/$pid/cgroup", "0::$path\n")? }
+
+/// Sizes are KiB.
+priv fn hold(path: str, pool: u64, held: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/sys/fs/cgroup$path")?
+    put("/sys/fs/cgroup$path/memory.stat", "zswap ${pool * 1024}\nzswapped ${held * 1024}\n")?
+}
+
+test "a cgroup's compressed swap is shared by swap, without what inner cgroups hold" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, swap: 300 })?
+        spawn(Fake { pid: 11, swap: 100 })?
+        spawn(Fake { pid: 12, swap: 200 })?
+        spawn(Fake { pid: 13, swap: 50 })?
+        for pid in [10u32, 11] { join(pid, "/a.slice/x.service")? }
+        join(12, "/a.slice/x.service/inner")?
+        // `helper` has no accounting of its own, so its processes count towards `y`.
+        join(13, "/a.slice/y.service/helper")?
+        hold("/a.slice", 9999, 9999)?
+        hold("/a.slice/x.service", 200, 600)?
+        hold("/a.slice/x.service/inner", 100, 200)?
+        // Half of what `y` holds is no process's.
+        hold("/a.slice/y.service", 40, 100)?
+        let c = Collector.open(.None)
+        let s = tick(mut c)
+        assert find(s, 10).zswap == 75 && find(s, 11).zswap == 25
+        assert find(s, 12).zswap == 100 && find(s, 13).zswap == 20
+        assert s.zswap_attributed == 220
+    }
+}
+
+test "cpu is a share of one core between ticks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, ticks: 1000 })?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        spawn(Fake { pid: 10, ticks: 1050 })?
+        let cpu = find(tick(mut c), 10).cpu ?? 0.0
+        assert cpu > 24.9 && cpu < 25.1
+    }
+}
+
+test "a reused PID starts afresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, ticks: 5000 })?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        spawn(Fake { pid: 10, start: 200, comm: "other", ticks: 1 })?
+        let p = find(tick(mut c), 10)
+        assert p.key.start == 200 && p.name == "other" && p.cpu.is_none()
+    }
+}
+
+test "a process that execs is renamed, and one that exits disappears" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, comm: "sh" })?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        spawn(Fake { pid: 10, comm: "vim" })?
+        assert find(tick(mut c), 10).name == "vim"
+        std.sys.Fs.remove_tree("/proc/10")?
+        assert tick(mut c).processes.is_empty()
+    }
+}
+
+test "between PSS reads RAM follows RSS" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, rss: 100_000, pss: 80_000 })?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        // Too small a change to reread, so the stale PSS on disk must not show.
+        spawn(Fake { pid: 10, rss: 100_400, pss: 1 })?
+        assert find(tick(mut c), 10).ram == 80_400
+        spawn(Fake { pid: 10, rss: 200_000, pss: 150_000 })?
+        assert find(tick(mut c), 10).ram == 150_000
+    }
+}
+
+/// A kernel that takes 3 ms over each `smaps_rollup`.
+priv layer SlowPss: std.sys.Fs needs { std.sys.Fs, std.sys.Clock.TestControl } {
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if path.ends_with("smaps_rollup") { std.sys.Clock.Test.advance(std.time.millis(3)) }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    ..
+}
+
+priv fn measured(s: Snapshot) -> u64 {
+    let n: u64 = 0
+    for p in s.processes { if !p.partial { n += 1 } }
+    n
+}
+
+test "PSS reads start with the selected process and keep to the budget on average" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        for pid in 10..16u32 { spawn(Fake { pid })? }
+        provide { SlowPss } {
+            let c = Collector.open(.None)
+            let focus = Focus { selected: .Some(Key { pid: 12, start: 100 }) }
+            let first = c.tick(focus, std.time.millis(1))
+            assert measured(first) == 1 && !find(first, 12).partial
+            // Unread processes still show their private memory.
+            assert find(first, 10).ram == 2500 && find(first, 10).swap == 70
+            // Each 3 ms read uses up three 1 ms ticks.
+            assert measured(c.tick(focus, std.time.millis(1))) == 1
+            assert measured(c.tick(focus, std.time.millis(1))) == 1
+            assert measured(c.tick(focus, std.time.millis(1))) == 2
+        }
+    }
+}
+
+test "PSS is reread after 45 s if RSS has moved, and after 5 minutes if not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        spawn(Fake { pid: 20 })?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        spawn(Fake { pid: 10, rss: 4004, pss: 1000 })?
+        spawn(Fake { pid: 20, pss: 1000 })?
+        std.sys.Clock.Test.advance(std.time.millis(44_000))
+        assert find(tick(mut c), 10).ram == 3004
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let s = tick(mut c)
+        assert find(s, 10).ram == 1000 && find(s, 20).ram == 3000
+        std.sys.Clock.Test.advance(std.time.millis(255_000))
+        assert find(tick(mut c), 20).ram == 1000
+    }
+}
+
+test "a GPU client is charged once, to the process that opened it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, start: 500 })?
+        spawn(Fake { pid: 20, start: 100 })?
+        open_gpu(10, 3, 7, 640, 0)?
+        open_gpu(20, 3, 7, 640, 0)?
+        open_gpu(20, 4, 7, 640, 0)?
+        open_gpu(20, 5, 8, 60, 0)?
+        let c = Collector.open(.None)
+        let s = tick(mut c)
+        assert find(s, 10).gpu == .Some(0) && find(s, 20).gpu == .Some(700)
+        assert s.gpu_attributed == 700
+    }
+}
+
+test "only the compositor is spared its shared buffers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        spawn(Fake { pid: 20 })?
+        open_gpu(10, 3, 1, 1000, 900)?
+        open_gpu(20, 3, 2, 1000, 900)?
+        let c = Collector.open(.Some(10))
+        let s = tick(mut c)
+        assert find(s, 10).gpu == .Some(100) && find(s, 20).gpu == .Some(1000)
+    }
+}
+
+test "a closed GPU descriptor is replaced by its duplicate" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        open_gpu(10, 3, 1, 1000, 0)?
+        open_gpu(10, 4, 1, 1000, 0)?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Fs.remove("/proc/10/fd/3")?
+        std.sys.Fs.remove("/proc/10/fdinfo/3")?
+        open_gpu(10, 4, 1, 1001, 0)?
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        assert find(tick(mut c), 10).gpu == .Some(1001)
+    }
+}
+
+test "GPU growth shows at once when large and by the next rescan when small" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        open_gpu(10, 3, 1, 1000, 0)?
+        let c = Collector.open(.None)
+        let _ = tick(mut c)
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        open_gpu(10, 3, 1, 1500, 0)?
+        assert find(tick(mut c), 10).gpu == .Some(1000)
+        put("/proc/meminfo", "MemTotal: 9000000 kB\nGPUActive: 600000 kB\n")?
+        assert find(tick(mut c), 10).gpu == .Some(1500)
+        open_gpu(10, 3, 1, 1600, 0)?
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        assert find(tick(mut c), 10).gpu == .Some(1600)
+    }
+}
+
+test "in a sandbox RAM falls back to private memory and GPU is unknown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        open_gpu(10, 3, 1, 1000, 0)?
+        provide { Sandbox } {
+            let c = Collector.open(.None)
+            let s = tick(mut c)
+            assert s.sandboxed
+            let p = find(s, 10)
+            assert p.partial && p.ram == 2500 && p.swap == 70 && p.gpu.is_none()
+        }
+    }
+}
+
+test "a process connected to the display is an app until it exits or runs another program" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        for pid in [10u32, 11, 12] { spawn(Fake { pid, comm: "web" })? }
+        // 11 has just forked from 10, so it still has its descriptors.
+        for pid in [10u32, 11] { std.sys.Fs.symlink("socket:[77]", "/proc/$pid/fd/3")? }
+        std.sys.Fs.symlink("socket:[78]", "/proc/12/fd/3")?
+        for pid in [10u32, 11, 12] { std.sys.Fs.symlink("/bin/web", "/proc/$pid/exe")? }
+        put("/clients", "77\n")?
+        let c = Collector.open(.None)
+        let s = tick(mut c)
+        assert find(s, 10).app && find(s, 11).app && !find(s, 12).app
+        assert find(s, 10).exe == "/bin/web"
+
+        std.sys.Fs.remove_tree("/proc/11")?
+        spawn(Fake { pid: 11, comm: "sh" })?
+        std.sys.Fs.symlink("/bin/sh", "/proc/11/exe")?
+        put("/clients", "")?
+        std.sys.Clock.Test.advance(std.time.millis(11_000))
+        let s = tick(mut c)
+        assert find(s, 10).app && !find(s, 11).app
+    }
+}
+
+test "a process that connects later becomes an app at the next rescan" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        let c = Collector.open(.None)
+        assert !find(tick(mut c), 10).app
+        std.sys.Fs.symlink("socket:[77]", "/proc/10/fd/3")?
+        put("/clients", "77\n")?
+        std.sys.Clock.Test.advance(std.time.millis(11_000))
+        // MemFs has no descriptor count to change, so this waits for the full rescan.
+        assert !find(tick(mut c), 10).app
+        std.sys.Clock.Test.advance(std.time.millis(300_000))
+        assert find(tick(mut c), 10).app
+    }
+}

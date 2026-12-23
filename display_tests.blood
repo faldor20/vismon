@@ -1,0 +1,53 @@
+namespace memscope.display
+
+priv struct Socket { name: str, peer: u32 }
+
+priv fn attribute(mut out: std.bytes.Bytes, kind: u16, body: [u8]) {
+    out.push_u16_le((body.len() + 4).to_u16())
+    out.push_u16_le(kind)
+    for b in body { out.push_byte(b) }
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// A datagram as the kernel writes it, ending the dump if `last`.
+priv fn reply(sockets: Vec<Socket>, last: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for s in sockets {
+        let from = out.len()
+        for word in [0u32, 20, 0, 0, 1, 77, 0, 0] { out.push_u32_le(word) }
+        if !s.name.is_empty() { attribute(mut out, NAME, std.bytes.of_str(s.name)) }
+        if s.peer > 0 {
+            let peer = std.bytes.Bytes.new()
+            peer.push_u32_le(s.peer)
+            attribute(mut out, PEER, peer)
+        }
+        out.put_u32_le(from, (out.len() - from).to_u32())
+    }
+    if last { for word in [20u32, 3, 0, 0, 0] { out.push_u32_le(word) } }
+    move out
+}
+
+test "clients are the peers of connected sockets with a display server's name" {
+    let out: Set<u64> = Set.new()
+    let more = collect(reply([
+        Socket { name: "/run/user/1000/wayland-1\0", peer: 11 }
+        Socket { name: "/run/user/1000/wayland-1\0", peer: 0 }
+        Socket { name: "/tmp/.X11-unix/X0", peer: 12 }
+        Socket { name: "\0/tmp/.X11-unix/X10", peer: 13 }
+        Socket { name: "", peer: 14 }
+        Socket { name: "/run/user/1000/bus\0", peer: 15 }
+        Socket { name: "/run/user/1000/wayland-1.lock", peer: 16 }
+        Socket { name: "/run/not-wayland-1", peer: 17 }
+    ], false), mut out)
+    assert more
+    assert out.len() == 3 && out.contains(11) && out.contains(12) && out.contains(13)
+    assert !collect(reply([Socket { name: "/x/wayland-0", peer: 18 }], true), mut out)
+    assert out.contains(18)
+}
+
+test "a cut-off datagram ends the list" {
+    let whole = reply([Socket { name: "/x/wayland-0", peer: 18 }], false)
+    let out: Set<u64> = Set.new()
+    assert !collect(whole.view_range(0, whole.len() - 4), mut out)
+    assert out.is_empty()
+}

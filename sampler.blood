@@ -1,0 +1,51 @@
+/// Runs the collector on a background thread, so its kernel time never holds up the window.
+namespace memscope.sampler
+
+/// What the window asks of the thread. Sending one takes effect at once: if a sample is overdue
+/// under the new interval, it is taken immediately.
+pub struct Plan {
+    pub interval: std.time.Duration = std.time.millis(2000)
+    pub focus: memscope.collector.Focus = memscope.collector.Focus {}
+    /// The window to wake when a snapshot is ready, once there is one.
+    pub window: u64 = 0
+}
+
+/// `ui.WindowHost` belongs to the UI thread; this one call of it is safe from any.
+pub shareable extern service Wake {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// An event kind `ui` doesn't know, so it wakes the window and does nothing else.
+const SAMPLE_READY: u64 = 0x4D53
+
+/// PSS time per tick. The first gets more, so the first table is mostly real numbers.
+const FIRST_BUDGET: std.time.Duration = std.time.millis(60)
+const BUDGET: std.time.Duration = std.time.millis(5)
+/// CPU use needs two samples, so the second comes early.
+const SECOND_AFTER: std.time.Duration = std.time.millis(500)
+
+/// Samples until `plans` closes, starting before the first one arrives.
+pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { Wake, std.sys.Fs, std.sys.Clock, memscope.display.Display } {
+    let collector = memscope.collector.Collector.open(compositor)
+    let plan = Plan {}
+    let first = true
+    loop {
+        let began = std.sys.Clock.now()
+        let snap = collector.tick(plan.focus, if first { FIRST_BUDGET } else { BUDGET })
+        if snapshots.try_send(move snap).is_err() { return () }
+        let _ = Wake.post_event(plan.window, SAMPLE_READY, 0, 0, 0)
+        loop {
+            let elapsed = std.sys.Clock.now() - began
+            let interval = (if first { SECOND_AFTER } else { plan.interval }).ns.to_u64()
+            if elapsed >= interval { break }
+            let got = plans.recv_timeout(interval - elapsed)
+            if got is .Err(e) { if e is .Closed { return () } else { break } }
+            if move got is .Ok(next) {
+                // The first snapshot can be ready before the window is.
+                if plan.window != next.window { let _ = Wake.post_event(next.window, SAMPLE_READY, 0, 0, 0) }
+                plan = move next
+            }
+        }
+        first = false
+    }
+}

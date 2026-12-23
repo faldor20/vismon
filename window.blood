@@ -1,0 +1,338 @@
+/// The window: a bar for the whole machine's memory above a tree of processes.
+namespace memscope.window
+
+@derive(Copy, Eq) pub enum Win { Main }
+
+pub enum Msg {
+    Sort { by: memscope.tree.Column }
+    Toggle { key: memscope.collector.Key }
+    Filter { text: str }
+    Rollup
+    /// For controls that exist only to be hovered.
+    Nothing
+}
+
+pub struct State {
+    snap: Option<memscope.collector.Snapshot> = .None
+    choice: memscope.tree.Choice = memscope.tree.Choice {}
+    order: memscope.tree.Order = memscope.tree.Order.new()
+    rows: Vec<memscope.tree.Row> = []
+    /// Written while drawing, the only time the hovered row is known.
+    over_rows: std.cell.Cell<bool> = std.cell.Cell.new(false)
+}
+
+const FOCUSED: std.time.Duration = std.time.millis(2000)
+const UNFOCUSED: std.time.Duration = std.time.millis(5000)
+const HIDDEN: std.time.Duration = std.time.millis(10_000)
+
+/// Opens the window and runs until it closes.
+pub fn run(compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, memscope.sampler.Wake, std.sys.Fs, std.sys.Clock, memscope.display.Display } {
+    let plans: std.sync.Channel<memscope.sampler.Plan> = std.sync.Channel.unbounded()
+    let snapshots: std.sync.Channel<memscope.collector.Snapshot> = std.sync.Channel.unbounded()
+    scope {
+        let sampler = fork { memscope.sampler.run(compositor, plans, snapshots) }
+        // A thread that forks counts as busy until it next joins, and while any does, the task pool
+        // rereads the cgroup limits four times a second. Joining here stops that.
+        std.tasks.Task.join_ok(fork { () })
+        interact(plans, snapshots)
+        plans.close()
+        std.tasks.Task.join_ok(move sampler)
+    }
+    std.sync.Channel.release(move plans)
+    std.sync.Channel.release(move snapshots)
+}
+
+priv fn interact(plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let s = State {}
+    let asked = memscope.sampler.Plan {}
+    while r.next(mut s, shell, draw, on) {
+        while move snapshots.try_recv() is .Ok(snap) {
+            s.receive(move snap)
+            r.invalidate(.Main)
+        }
+        let window = r.window_handle(.Main)
+        let interval = pace(mut r)
+        let visible: Vec<memscope.collector.Key> = [row.key for row in s.rows]
+        if interval != asked.interval || window != asked.window || visible != asked.focus.visible {
+            asked = memscope.sampler.Plan { interval, window, focus: memscope.collector.Focus { visible } }
+            let _ = plans.try_send(asked.clone())
+        }
+    }
+}
+
+/// How often to sample. Wayland doesn't say when a window is hidden, but the compositor stops
+/// taking its frames, and `ui` records one it couldn't hand over as having taken no time.
+priv fn pace(mut r: ui.app.Runner<Win, Msg>) -> std.time.Duration needs { ui.WindowHost } {
+    let hidden = false
+    let _ = r.with_window(.Main) { mut w => hidden = w.last_gpu_us == 0 }
+    if hidden { return HIDDEN }
+    if r.window(.Main) is .Some(info) && !info.focused { UNFOCUSED } else { FOCUSED }
+}
+
+pub fn State.receive(mut s: State, move snap: memscope.collector.Snapshot) {
+    s.snap = .Some(move snap)
+    s.arrange(s.over_rows.get())
+}
+
+priv fn State.arrange(mut s: State, hold: bool) {
+    if s.snap is .Some(snap) { s.rows = memscope.tree.rows(snap, s.choice, mut s.order, hold) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    // Only a new sort may move rows the pointer is over.
+    let hold = true
+    match move msg {
+        .Sort { by } => {
+            s.choice.descending = if s.choice.sort == by { !s.choice.descending } else { by != .Name }
+            s.choice.sort = by
+            hold = false
+        }
+        .Toggle { key } => { if !s.choice.expanded.remove(key) { s.choice.expanded.insert(key) } }
+        .Filter { text } => s.choice.filter = move text
+        .Rollup => { s.choice.rollup = !s.choice.rollup; hold = false }
+        .Nothing => return ()
+    }
+    s.arrange(hold)
+}
+
+pub fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) { sh.window(.Main, "memscope", 1100.0, 700.0) }
+
+const PAD: f32 = 20.0
+const GAP: f32 = 12.0
+const ROW_H: f32 = 26.0
+const INDENT: f32 = 16.0
+const NUM_W: f32 = 72.0
+const BAR_W: f32 = 200.0
+const SMALL: f32 = 12.0
+
+priv struct Column { by: memscope.tree.Column, title: str }
+
+priv const COLUMNS: [Column; 6] = [
+    Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
+    Column { by: .Gpu, title: "GPU" }, Column { by: .Zswap, title: "Zswap" }, Column { by: .Swap, title: "Swap" }
+]
+
+/// RAM, GPU, kernel and swap were checked together for colour-blind separation on this background.
+priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, other: ui.Color, track: ui.Color }
+
+priv fn ink() -> Ink {
+    Ink {
+        t: ui.Theme.dark()
+        ram: ui.Color.from_rgb(0x338ced, 1.0), gpu: ui.Color.from_rgb(0xe76624, 1.0)
+        kernel: ui.Color.from_rgb(0x00a888, 1.0), swap: ui.Color.from_rgb(0x9887ef, 1.0)
+        cache: ui.Color.from_rgb(0x52525b, 1.0), other: ui.Color.from_rgb(0x71717a, 1.0), track: ui.Color.from_rgb(0x222226, 1.0)
+    }
+}
+
+/// Styles last one frame, so they are made once per draw.
+priv struct Styles { ink: Ink, strong: ui.StyleId, plain: ui.StyleId, muted: ui.StyleId, num: ui.StyleId, num_faint: ui.StyleId }
+
+priv fn styles(mut v: ui.View<Msg>) -> Styles {
+    let i = ink()
+    Styles {
+        strong: v.style(ui.Style { color: .Some(i.t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+        plain: v.style(ui.Style { color: .Some(i.t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        muted: v.style(ui.Style { color: .Some(i.t.muted), font: ui.Font.sized(SMALL, ui.FACE_REGULAR) })
+        num: v.style(ui.Style { color: .Some(i.t.text), font: ui.Font.aligned(SMALL, ui.FACE_TABULAR_MONO, .Right) })
+        num_faint: v.style(ui.Style { color: .Some(i.t.subtle), font: ui.Font.aligned(SMALL, ui.FACE_TABULAR_MONO, .Right) })
+        ink: move i
+    }
+}
+
+pub fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
+    let st = styles(mut v)
+    let root = v.style(ui.Style { bg: .Some(st.ink.t.bg), pad: ui.Insets.all(PAD) })
+    v.col("root", ui.Box { h: .Fill, gap: GAP, style: root }) { mut v =>
+        if s.snap is .Some(snap) {
+            if snap.sandboxed { v.text("sandboxed", SANDBOXED, st.plain) }
+            let hint = machine(snap, st, mut v)
+            toolbar(s, st, mut v)
+            header(s.choice, st, mut v)
+            let over = table(s, snap, st, mut v)
+            s.over_rows.set(over is .Some(_))
+            if over is .Some(i) { hint = describe(s.rows[i], snap) }
+            v.text_box("hint", if hint.is_empty() { "${snap.processes.len()} processes" } else { move hint }, .Fill, .Fixed(18.0), st.muted)
+        } else {
+            v.text("wait", "Reading processes…", st.muted)
+        }
+    }
+}
+
+const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are incomplete. memscope is running inside a sandbox, such as an AppImage's: start it from a normal terminal instead."
+
+priv struct Segment { name: str, about: str, size: u64, color: ui.Color }
+
+/// The machine's RAM and swap. Returns an explanation of whichever part is under the pointer.
+priv fn machine(snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> str {
+    let m = snap.system
+    let i = st.ink
+    let segments = [
+        Segment { name: "Apps", about: "Memory programs allocated. The RAM column adds up to more, because it also counts the program files they have open.", size: m.apps, color: i.ram }
+        Segment { name: if m.gpu_estimated { "GPU (estimated)" } else { "GPU" }, about: "Graphics buffers held in RAM.", size: m.gpu, color: i.gpu }
+        Segment { name: "Kernel", about: "The kernel's own data: slab caches, page tables and stacks.", size: m.kernel, color: i.kernel }
+        Segment { name: "Zswap", about: "RAM used to hold ${memscope.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
+        Segment { name: "Other", about: "RAM the kernel doesn't account for in any other group.", size: m.other, color: i.other }
+        Segment { name: "Cache", about: "Copies of files. Given up as soon as programs need the space.", size: m.cache, color: i.cache }
+        Segment { name: "Free", about: "RAM nothing is using.", size: m.free, color: i.track }
+    ]
+    v.row("ram", ui.Box { align: .Center }) { mut v =>
+        v.text_box("used", "RAM  ${memscope.format.gib(m.total - m.available)} / ${memscope.format.gib(m.total)} GB", .Fill, .Hug, st.strong)
+        v.text("free", "${memscope.format.gib(m.available)} GB available", st.muted)
+    }
+    let width = v.width() - 2.0 * PAD
+    let clip = v.style(ui.Style { bg: .Some(i.track), radius: 4.0, clip_children: true })
+    v.row("bar", ui.Box { h: .Fixed(16.0), style: clip }) { mut v =>
+        let x: f32 = 0.0
+        for g in segments {
+            let w = width * g.size.to_f32() / m.total.to_f32()
+            // The gap comes out of the segment, so the ones after it stay in the right place.
+            if w > 2.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, w - 2.0, 16.0), fill: g.color }) }
+            x += w
+        }
+    }
+    let hint = ""
+    v.row("legend", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+        for n in 0..segments.len() {
+            let g = segments[n]
+            if v.is_hovered(v.scope_id().index(n)) {
+                hint = g.about.clone()
+                if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${memscope.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }
+                if n == 3 && m.zswap > snap.zswap_attributed { hint.push(" ${memscope.format.size(m.zswap - snap.zswap_attributed)} of it can't be traced to a process.") }
+            }
+            v.row_ix(n, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.Nothing)
+                swatch(g.color, mut v)
+                v.text("name", "${g.name}  ${memscope.format.size(g.size)}", st.muted)
+            }
+        }
+        v.spacer("gap", .Fill, .Hug)
+        let used = m.swap_total - m.swap_free
+        if v.is_hovered(v.scope_id().index(segments.len())) {
+            hint = "${memscope.format.size(used)} of ${memscope.format.size(m.swap_total)} swap space used. ${memscope.format.size(m.swap_compressed)} of it is compressed into ${memscope.format.size(m.zswap)} of RAM, shown as Zswap."
+        }
+        v.row_ix(segments.len(), ui.Box { w: .Hug, align: .Center }) { mut v =>
+            v.on_click(.Nothing)
+            v.text("swap", "Swap  ${memscope.format.size(used)}, ${memscope.format.size(m.swap_on_disk)} on disk", st.muted)
+        }
+        let track = v.style(ui.Style { bg: .Some(i.track), radius: 3.0, clip_children: true })
+        v.row("swapbar", ui.Box { w: .Fixed(120.0), h: .Fixed(8.0), style: track }) { mut v =>
+            stripes(0.0, if m.swap_total == 0 { 0.0 } else { 120.0 * used.to_f32() / m.swap_total.to_f32() }, 8.0, i.swap, mut v)
+        }
+    }
+    move hint
+}
+
+priv fn swatch(color: ui.Color, mut v: ui.View<Msg>) {
+    let dot = v.style(ui.Style { bg: .Some(color), radius: 2.0 })
+    v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot })
+}
+
+/// Swap's fill. The hatching marks it as not being part of RAM.
+priv fn stripes(x: f32, w: f32, h: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let at: f32 = 0.0
+    while at < w {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + at, 0.0, std.num.min(2.0, w - at), h), fill: color })
+        at += 4.0
+    }
+}
+
+priv fn toolbar(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let t = st.ink.t
+    let field = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(if s.choice.filter.is_empty() { t.subtle } else { t.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let on_box = v.style(ui.Style { bg: .Some(st.ink.ram), border: .Some(st.ink.ram), border_w: 1.0, radius: 3.0 })
+    let off_box = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.subtle), border_w: 1.0, radius: 3.0 })
+    let tick = v.style(ui.Style { color: .Some(t.bg), font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center) })
+    v.row("tools", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+        v.field("filter", "Filter by name, command or PID", s.choice.filter, ui.FieldSpec { w: .Fixed(300.0), h: .Fixed(30.0), style: field }) { move text => .Filter { text: move text } }
+        v.row("rollup", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(.Rollup)
+            v.row("box", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, style: if s.choice.rollup { on_box } else { off_box } }) { mut v =>
+                v.text_box("tick", if s.choice.rollup { "✓" } else { "" }, .Fill, .Hug, tick)
+            }
+            v.text("label", "Roll up children", st.plain)
+        }
+    }
+}
+
+priv fn header(c: memscope.tree.Choice, st: Styles, mut v: ui.View<Msg>) {
+    let t = st.ink.t
+    let left = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.sized(SMALL, ui.FACE_MEDIUM) })
+    let right = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Right) })
+    let arrow = if c.descending { "↓" } else { "↑" }
+    v.row("head", ui.Box { gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+        v.button_box("name", if c.sort is .Name { "Name $arrow" } else { "Name" }, .Fill, .Fixed(20.0), left, .Sort { by: .Name })
+        for i in 0..COLUMNS.len() {
+            let col = COLUMNS[i]
+            v.col_ix(i, ui.Box { w: .Fixed(NUM_W) }) { mut v =>
+                v.button_box("sort", if c.sort == col.by { "$arrow ${col.title}" } else { col.title.clone() }, .Fill, .Fixed(20.0), right, .Sort { by: col.by })
+            }
+        }
+        v.text_box("share", "Share of RAM", .Fixed(BAR_W), .Fixed(20.0), left)
+    }
+}
+
+/// Draws the rows, and returns which one the pointer is over.
+priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<u64> {
+    let t = st.ink.t
+    let line = v.style(ui.Style { hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let clip = v.style(ui.Style { clip_children: true })
+    let track = v.style(ui.Style { bg: .Some(st.ink.track), radius: 3.0, clip_children: true })
+    let faint = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let over: Option<u64> = .None
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.rows.len() {
+            let row = s.rows[i]
+            let id = row.key.pid.to_u64() * 2 + (if row.is_self { 1 } else { 0 })
+            if v.is_hovered(v.scope_id().index(id)) { over = .Some(i) }
+            let u = row.usage
+            let num = if row.dimmed { st.num_faint } else { st.num }
+            v.row_ix(id, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: GAP, style: line }) { mut v =>
+                v.on_click(if row.branch is .Leaf { .Nothing } else { .Toggle { key: row.key } })
+                v.row("name", ui.Box { align: .Center, gap: 8.0, style: clip }) { mut v =>
+                    v.spacer("indent", .Fixed(INDENT * row.depth.to_f32()), .Hug)
+                    v.text_box("branch", match row.branch { .Leaf => "", .Closed => "▸", .Open => "▾" }, .Fixed(12.0), .Hug, st.muted)
+                    let quiet = row.dimmed || row.is_self
+                    if row.is_self { v.text("text", "self", faint) } else { v.text("text", snap.processes[row.process].name, if quiet { faint } else { st.plain }) }
+                    if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
+                    if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${memscope.format.size(size)}", faint) }
+                }
+                let cells = [
+                    if u.cpu is .Some(x) { memscope.format.percent(x) } else { "" }
+                    memscope.format.estimate(u.in_ram(), u.partial)
+                    memscope.format.estimate(u.ram, u.partial)
+                    if u.gpu is .Some(x) { memscope.format.size(x) } else { "" }
+                    memscope.format.estimate(u.zswap, true)
+                    memscope.format.estimate(u.swap, u.partial)
+                ]
+                for n in 0..cells.len() { v.col_ix(n, ui.Box { w: .Fixed(NUM_W) }) { mut v => v.text_box("n", cells[n], .Fill, .Hug, num) } }
+                v.row("share", ui.Box { w: .Fixed(BAR_W), h: .Fixed(8.0), style: track }) { mut v => share(u, snap.system.total, st.ink, mut v) }
+            }
+        }
+    }
+    over
+}
+
+/// RAM, GPU and zswap, on a scale where the full width is all the machine's RAM. Then, striped, the
+/// further RAM its swap would need if it all came back.
+priv fn share(u: memscope.tree.Usage, total: u64, i: Ink, mut v: ui.View<Msg>) {
+    let scale = BAR_W / total.to_f32()
+    let ram = u.ram.to_f32() * scale
+    let gpu = (u.gpu ?? 0).to_f32() * scale
+    if ram > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, ram, 8.0), fill: i.ram }) }
+    if gpu > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ram, 0.0, gpu, 8.0), fill: i.gpu }) }
+    let zswap = u.zswap.to_f32() * scale
+    if zswap > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ram + gpu, 0.0, zswap, 8.0), fill: i.swap }) }
+    let swap = u.swap.saturating_sub(u.zswap).to_f32() * scale
+    if swap > 1.0 { stripes(ram + gpu + zswap + 2.0, swap, 8.0, i.swap, mut v) }
+}
+
+priv fn describe(row: memscope.tree.Row, snap: memscope.collector.Snapshot) -> str {
+    let p = snap.processes[row.process]
+    let of = 100.0 * row.usage.in_ram().to_f64() / snap.system.total.to_f64()
+    let note = if row.usage.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
+    let origin = memscope.tree.origin(snap, row.process)
+    let from = if origin.is_empty() { "" } else { "   from $origin" }
+    "pid ${p.key.pid}   ${memscope.format.percent(of)} of RAM$note$from   ${p.command}"
+}

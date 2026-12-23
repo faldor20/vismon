@@ -1,0 +1,51 @@
+namespace memscope.procfs
+
+test "stat counts fields from the last parenthesis" {
+    let s = stat(b"42 (a) b (c) S 7 42 42 0 -1 4194304 141 0 0 0 30 12 0 0 12 -8 5 0 18687505 10719232 704 184467") ?? return ()
+    assert s.comm == "a) b (c"
+    assert s.ppid == 7 && !s.kernel_thread
+    assert s.cpu_ticks == 42 && s.threads == 5 && s.start == 18687505 && s.rss_pages == 704
+}
+
+test "stat recognises kernel threads and refuses truncated text" {
+    let k = stat(b"9 (kworker/0:1) I 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 20 0 1 0 33 0 0 184467")
+    assert k.is_some() && k is .Some(s) && s.kernel_thread
+    assert stat(b"9 (x) S 1 2").is_none()
+    assert stat(b"").is_none()
+}
+
+test "size matches whole keys only and understands every unit" {
+    let t = b"Rss: 9 kB\nPss:        383 kB\nPss_Dirty: 5 kB\nSwapPss: 7 kB\nraw:\t8192\nbig: 3 MiB\n"
+    assert size(t, b"Pss") == 383 && size(t, b"SwapPss") == 7
+    assert size(t, b"raw") == 8 && size(t, b"big") == 3072
+    assert size(t, b"Dirty") == 0
+}
+
+test "gpu_client splits system RAM from memory on the card" {
+    let t = b"pos:\t0\ndrm-driver:\txe\ndrm-client-id:\t72\ndrm-pdev:\t0000:00:02.0\ndrm-total-gtt:\t999 KiB\ndrm-resident-system:\t1 MiB\ndrm-resident-gtt:\t96 KiB\ndrm-shared-gtt:\t48 KiB\ndrm-purgeable-gtt:\t4 KiB\ndrm-resident-vram0:\t5 MiB\ndrm-shared-vram0:\t5 MiB\ndrm-cycles-rcs:\t77\n"
+    assert gpu_client(t) == .Some(GpuClient { id: "0000:00:02.0/72", resident: 1120, shared: 48, purgeable: 4, vram: 5120 })
+    assert gpu_client(b"pos:\t0\nflags:\t02\n").is_none()
+}
+
+test "unit is the innermost service or scope" {
+    assert unit(b"0::/user.slice/user@1000.service/app.slice/foo.scope\n") == "foo.scope"
+    assert unit(b"0::/system.slice/nix-daemon.service/supervisor\n") == "nix-daemon.service"
+    assert unit(b"0::/init.scope\n") == "init.scope"
+    assert unit(b"0::/\n") == "" && unit(b"") == ""
+}
+
+test "display_name undoes wrappers, store paths, login shells and rewritten arguments" {
+    assert display_name(b"/nix/store/abc-ghostty/bin/.ghostty-wrapped\0--x\0", "ghostty") == "ghostty"
+    assert display_name(b"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-run-thing\0", "x") == "run-thing"
+    assert display_name(b"-fish\0", "fish") == "fish"
+    assert display_name(b"sshd: eli@pts/0", "sshd") == "sshd"
+    assert display_name(b"", ".Hyprland-wrapp") == ".Hyprland-wrapp"
+}
+
+test "display_name adds the role Chromium states" {
+    assert display_name(b"/opt/ardia/ardia --type=gpu-process --x=1", "ardia") == "ardia (gpu)"
+    assert display_name(b"/opt/chrome\0--type=renderer\0", "chrome") == "chrome (renderer)"
+    assert display_name(b"/opt/chrome\0--type=utility\0--utility-sub-type=network.mojom.NetworkService\0", "chrome") == "chrome (network)"
+}
+
+test "command joins arguments with spaces" { assert command(b"ls\0-l\0/tmp\0") == "ls -l /tmp" }

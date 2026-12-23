@@ -1,0 +1,261 @@
+/// Arranges a snapshot's processes into the rows of the table: grouped by app
+/// and parent, rolled up, sorted
+/// and filtered. Pure, apart from the `Order` it keeps between snapshots.
+namespace memscope.tree
+
+@derive(Copy, Eq)
+pub enum Column { Name, Cpu, InRam, Ram, Gpu, Zswap, Swap }
+
+/// What the user has chosen to see.
+pub struct Choice {
+    pub rollup: bool = true
+    pub sort: Column = .InRam
+    pub descending: bool = true
+    pub filter: str = ""
+    pub expanded: Set<memscope.collector.Key> = Set.new()
+}
+
+/// What one process uses, or several together. Sizes are KiB.
+@derive(Copy)
+pub struct Usage {
+    pub cpu: Option<f64> = .None
+    pub ram: u64 = 0
+    /// Absent when no process in the sum lets its GPU memory be read.
+    pub gpu: Option<u64> = .None
+    /// The part of `swap` that is still in RAM, at its compressed size.
+    pub zswap: u64 = 0
+    pub swap: u64 = 0
+    pub partial: bool = false
+}
+
+pub fn Usage.in_ram(u: Usage) -> u64 { u.ram + (u.gpu ?? 0) + u.zswap }
+
+@derive(Copy, Eq)
+pub enum Branch { Leaf, Closed, Open }
+
+@derive(Copy)
+pub struct Row {
+    pub key: memscope.collector.Key
+    /// Its index in the snapshot's processes.
+    pub process: u64
+    pub depth: u64
+    pub branch: Branch
+    pub usage: Usage
+    /// Living descendants.
+    pub below: u64
+    /// In RAM of descendants this row neither shows nor adds up, when rollup is off.
+    pub hidden: Option<u64>
+    /// The parent's own share, listed among its children when rollup is on.
+    pub is_self: bool
+    /// Kept only because a descendant matches the filter.
+    pub dimmed: bool
+}
+
+/// The order siblings were last sorted into, so it can be held still under the pointer.
+pub struct Order { priv rank: Map<memscope.collector.Key, u64> = Map.new() }
+
+pub fn Order.new() -> Order { Order {} }
+
+priv struct Node {
+    parent: Option<u64> = .None
+    children: Vec<u64> = []
+    own: Usage
+    total: Usage
+    below: u64 = 0
+    matches: bool = false
+    kept: bool = false
+}
+
+/// The rows to show. `hold` keeps siblings in the order they already have; new ones go last.
+pub fn rows(snap: memscope.collector.Snapshot, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
+    let nodes = link(snap.processes, parents(snap))
+    let roots: Vec<u64> = [i for i in 0..nodes.len() if nodes[i].parent.is_none()]
+    let needle = std.text.lower(choice.filter.trim())
+    let found = walk(nodes, roots)
+    for i in 0..nodes.len() { nodes[i].matches = matches(snap.processes[i], needle) }
+    // Children come after their parents in `found`, so backwards every child is finished first.
+    for at in 0..found.len() {
+        let i = found[found.len() - 1 - at]
+        nodes[i].kept = nodes[i].kept || nodes[i].matches
+        if nodes[i].parent is .Some(up) {
+            nodes[up].total = add(nodes[up].total, nodes[i].total)
+            nodes[up].below += nodes[i].below + 1
+            nodes[up].kept = nodes[up].kept || nodes[i].kept
+        }
+    }
+
+    if !hold { order.rank.clear() }
+    arrange(mut roots, snap.processes, nodes, choice, mut order)
+    for i in found {
+        let children = std.mem.take(mut nodes[i].children)
+        arrange(mut children, snap.processes, nodes, choice, mut order)
+        nodes[i].children = move children
+    }
+    emit(snap.processes, nodes, roots, choice, !needle.is_empty())
+}
+
+/// Processes that start whole sessions: init, the user's service manager, and the compositor with
+/// whatever launched it. Everything else would be under them, so their children are top-level.
+priv fn boundaries(procs: Vec<memscope.collector.Process>, at: Map<u32, u64>, compositor: Option<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for p in procs {
+        if p.key.pid == 1 || (p.name == "systemd" && std.text.contains(p.command, "--user")) { out.insert(p.key.pid) }
+    }
+    let next = compositor
+    while next is .Some(pid) {
+        if !out.insert(pid) { break }
+        next = if at.get_cloned(pid) is .Some(i) { .Some(procs[i].ppid) } else { .None }
+    }
+    move out
+}
+
+/// Each process's parent, unless that is a boundary or has exited.
+priv fn parents(snap: memscope.collector.Snapshot) -> Vec<Option<u64>> {
+    let procs = snap.processes
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..procs.len() { at.insert(procs[i].key.pid, i) }
+    let tops = boundaries(procs, at, snap.compositor)
+    let out: Vec<Option<u64>> = []
+    for i in 0..procs.len() {
+        let ppid = procs[i].ppid
+        let up: Option<u64> = if tops.contains(ppid) { .None } else { at.get_cloned(ppid) }
+        // A parent that started later is a reused PID.
+        out.push(if up is .Some(n) && n != i && procs[n].key.start <= procs[i].key.start { up } else { .None })
+    }
+    move out
+}
+
+/// Whether a process is an app of its own rather than part of its parent. The helpers of a browser
+/// connect to the display too, but run the same program as it.
+priv fn stands_alone(p: memscope.collector.Process, parent: memscope.collector.Process) -> bool {
+    p.app && (p.exe.is_empty() || p.exe != parent.exe)
+}
+
+/// What started an app that would otherwise be under its parent, as in `ghostty › fish`. Empty for
+/// every other process.
+pub fn origin(snap: memscope.collector.Snapshot, process: u64) -> str {
+    let up = parents(snap)
+    let out = ""
+    let at = process
+    while up[at] is .Some(n) {
+        let alone = stands_alone(snap.processes[at], snap.processes[n])
+        // Stop below the row that holds the launcher; and other processes aren't split off at all.
+        if alone != (at == process) { break }
+        let name = snap.processes[n].name
+        out = if out.is_empty() { name.clone() } else { "$name › $out" }
+        at = n
+    }
+    move out
+}
+
+priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    for p in procs {
+        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial }
+        nodes.push(Node { own, total: own })
+    }
+    for i in 0..procs.len() {
+        if parents[i] is .Some(up) && !stands_alone(procs[i], procs[up]) {
+            nodes[i].parent = .Some(up)
+            nodes[up].children.push(i)
+        }
+    }
+    move nodes
+}
+
+/// Every node, parents before children.
+priv fn walk(nodes: Vec<Node>, roots: Vec<u64>) -> Vec<u64> {
+    let out = roots.clone()
+    let next: u64 = 0
+    while next < out.len() {
+        for c in nodes[out[next]].children { out.push(c) }
+        next += 1
+    }
+    move out
+}
+
+priv fn add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        cpu: if a.cpu is .Some(x) { .Some(x + (b.cpu ?? 0.0)) } else { b.cpu }
+        ram: a.ram + b.ram
+        gpu: if a.gpu is .Some(x) { .Some(x + (b.gpu ?? 0)) } else { b.gpu }
+        zswap: a.zswap + b.zswap
+        swap: a.swap + b.swap
+        partial: a.partial || b.partial
+    }
+}
+
+priv fn matches(p: memscope.collector.Process, needle: str) -> bool {
+    needle.is_empty() || std.text.contains(std.text.lower(p.name), needle)
+        || std.text.contains(std.text.lower(p.command), needle) || "${p.key.pid}" == needle
+}
+
+priv fn shown(n: Node, rollup: bool) -> Usage { if rollup { n.total } else { n.own } }
+
+priv fn compare(a: Usage, b: Usage, by: Column) -> std.Ordering {
+    match by {
+        .Cpu => {
+            let x = a.cpu ?? 0.0
+            let y = b.cpu ?? 0.0
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        .Ram => a.ram.cmp(b.ram)
+        .Gpu => (a.gpu ?? 0).cmp(b.gpu ?? 0)
+        .Zswap => a.zswap.cmp(b.zswap)
+        .Swap => a.swap.cmp(b.swap)
+        .InRam | .Name => a.in_ram().cmp(b.in_ram())
+    }
+}
+
+/// Sorts siblings: by the order they had, then by the chosen column, then by PID.
+priv fn arrange(mut siblings: Vec<u64>, procs: Vec<memscope.collector.Process>, nodes: Vec<Node>, choice: Choice, mut order: Order) {
+    let sorted: Vec<(u64, u64)> = []
+    for i in siblings { sorted.push((order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, i)) }
+    sorted.sort_by { x, y =>
+        let i = x.1
+        let j = y.1
+        let by = if choice.sort is .Name { std.text.lower(procs[i].name).cmp(std.text.lower(procs[j].name)) } else {
+            compare(shown(nodes[i], choice.rollup), shown(nodes[j], choice.rollup), choice.sort)
+        }
+        x.0.cmp(y.0).then(if choice.descending { by.reverse() } else { by }).then(procs[i].key.pid.cmp(procs[j].key.pid))
+    }
+    siblings.clear()
+    for s in sorted {
+        siblings.push(s.1)
+        if s.0 == std.u64.MAX { order.rank.insert(procs[s.1].key, order.rank.len()) }
+    }
+}
+
+/// While filtering, every branch with a match in it is open and the rest is left out.
+priv fn emit(procs: Vec<memscope.collector.Process>, nodes: Vec<Node>, roots: Vec<u64>, choice: Choice, filtering: bool) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let stack: Vec<(u64, u64)> = []
+    for at in 0..roots.len() { stack.push((roots[roots.len() - 1 - at], 0)) }
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let i = top.0
+        let depth = top.1
+        if !nodes[i].kept { continue }
+        let key = procs[i].key
+        let some_below = false
+        for c in nodes[i].children { if nodes[c].kept { some_below = true } }
+        let branch: Branch = if !some_below { .Leaf } else if filtering || choice.expanded.contains(key) { .Open } else { .Closed }
+        let row = Row {
+            key, process: i, depth, branch
+            usage: shown(nodes[i], choice.rollup)
+            below: nodes[i].below
+            hidden: if !choice.rollup && branch is .Closed { .Some(nodes[i].total.in_ram() - nodes[i].own.in_ram()) } else { .None }
+            is_self: false
+            dimmed: !nodes[i].matches
+        }
+        out.push(row)
+        if !(branch is .Open) { continue }
+        if choice.rollup && nodes[i].matches {
+            out.push(Row { depth: depth + 1, branch: .Leaf, usage: nodes[i].own, below: 0, is_self: true, ..row })
+        }
+        let n = nodes[i].children.len()
+        for at in 0..n { stack.push((nodes[i].children[n - 1 - at], depth + 1)) }
+    }
+    move out
+}
