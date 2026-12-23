@@ -17,7 +17,8 @@ jobs:
 
       - name: Check the tag against package.blood
         if: github.ref_type == 'tag'
-        run: grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+        run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
 
       # Blood runs in bubblewrap inside Nix's sandbox, which Ubuntu's AppArmor rules forbid.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
