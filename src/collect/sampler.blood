@@ -26,7 +26,7 @@ const BUDGET: std.time.Duration = std.time.millis(5)
 const SECOND_AFTER: std.time.Duration = std.time.millis(500)
 
 /// Samples until `plans` closes, starting before the first one arrives.
-pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: std.sync.Channel<vismon.collector.Snapshot>) needs { Wake, std.sys.Fs, std.sys.Clock, vismon.display.Display } {
+pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: std.sync.Channel<vismon.collector.Snapshot>) needs { Wake, std.sys.Fs, std.sys.Clock, vismon.display.Display, vismon.sockets.Sockets } {
     let collector = vismon.collector.Collector.open(compositor)
     let plan = Plan {}
     let first = true

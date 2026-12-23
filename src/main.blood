@@ -2,7 +2,7 @@
 namespace vismon
 
 /// Prints one snapshot as JSON, over two ticks because CPU use needs an interval.
-fn dump() needs { std.sys.Host, vismon.display.Display } {
+fn dump() needs { std.sys.Host, vismon.display.Display, vismon.sockets.Sockets } {
     let c = vismon.collector.Collector.open(vismon.collector.find_compositor(vismon.settings.load().compositor))
     let focus = vismon.collector.Focus { everything: true }
     let _ = c.tick(focus, std.time.millis(10_000))
@@ -12,7 +12,7 @@ fn dump() needs { std.sys.Host, vismon.display.Display } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, vismon.sampler.Wake, vismon.display.Netlink, vismon.signal.Pidfd, vismon.display.Display.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, vismon.sampler.Wake, vismon.netlink.Netlink, vismon.signal.Pidfd, vismon.display.Display.Kernel, vismon.sockets.Sockets.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
         if std.os.args().contains("--dump") { dump() } else { 
             let set = vismon.settings.load()
             vismon.window.run(set, vismon.collector.find_compositor(set.compositor))

@@ -21,7 +21,22 @@ pub struct Link {
 pub struct Machine {
     /// The physical interfaces that are up.
     pub links: Vec<Link> = []
+    pub minute: Option<Minute> = .None
+    /// Of all connections that leave the machine.
+    pub quality: Quality = Quality {}
+    /// When processes were read before, if they were read this tick: what `Use.down_now` covers.
+    pub since: Option<u64> = .None
 }
+
+/// Bytes that the physical interfaces carried in the last minute, and for whom.
+@derive(Copy, std.Json)
+pub struct Minute { pub down: Purpose, pub up: Purpose }
+
+/// `containers` is an estimate, because their traffic with each other is in it.
+@derive(Copy, std.Json)
+pub struct Purpose { pub apps: u64, pub containers: u64, pub untraced: u64 }
+
+pub fn Purpose.all(p: Purpose) -> u64 { p.apps + p.containers + p.untraced }
 
 /// All interfaces together.
 pub fn Machine.down(m: Machine) -> Option<u64> { sum([l.down for l in m.links]) }
@@ -35,19 +50,66 @@ priv fn sum(xs: Vec<Option<u64>>) -> Option<u64> {
 
 priv struct Tracked { recent: vismon.recent.Recent<vismon.procfs.LinkCount>, faults_before: u64 }
 
+@derive(Copy)
+priv struct Totals { carried: Tally, traced: Tally, contained: Tally }
+
 pub struct Network {
     /// Whether each interface is physical and up.
     priv counted: Map<str, bool> = Map.new()
     priv links: Map<str, Tracked> = Map.new()
+    /// What they have carried since vismon started.
+    priv carried: Tally = Tally {}
+    priv minute: vismon.recent.Recent<Totals> = vismon.recent.Recent.over(MINUTE_S)
+    priv flows: Flows = Flows {}
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 pub fn Network.new() -> Network { Network {} }
 
-/// Reads the machine's figures. `rescan` looks again at which interfaces there are.
+/// Notes which connections have closed. Comes before the rest on every tick.
+pub fn Network.follow(mut n: Network) needs { vismon.sockets.Sockets } { n.flows.finish() }
+
+/// Lists the connections, for `read`. Returns the cgroups whose processes' descriptors should be looked
+/// at again first, because one of them holds a connection that isn't in `held`: in all of them if it's
+/// true, and else in those that have opened or closed something. `held` has the inodes of each process's
+/// sockets, and leaves out processes whose descriptors can't be followed.
+pub fn Network.list(mut n: Network, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, scan: vismon.collector.Scan) -> Map<str, bool> needs { std.sys.Fs, vismon.sockets.Sockets } {
+    n.flows.list(members, held, scan)
+}
+
+/// Reads what each process has carried.
+pub fn Network.read(mut n: Network, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, now: u64, scan: vismon.collector.Scan) needs { std.sys.Fs } {
+    n.flows.read(members, held, now, scan, mut n.buf)
+}
+
+/// When processes were last read.
+pub fn Network.read_at(n: Network) -> Option<u64> { n.flows.read_at }
+
+/// What a process has carried, or the unit or container it stands for. Nothing when none is known.
+pub fn Network.used(n: Network, key: vismon.collector.Key) -> Option<Use> { n.flows.used(key) }
+
+/// Every connection that has an owner, as last listed.
+pub fn Network.connections(n: Network) -> Vec<Connection> { n.flows.connections() }
+
+/// Reads the machine's figures, after `read` if there is one. `rescan` looks again at which interfaces
+/// there are, and at whose the last minute's traffic was.
 pub fn Network.machine(mut n: Network, now: u64, rescan: bool) -> Machine needs { std.sys.Fs } {
     if rescan { n.counted = Map.new() }
-    Machine { links: n.links(now) }
+    let links = n.links(now)
+    if rescan { n.minute.push(now, Totals { carried: n.carried, traced: n.flows.traced, contained: n.flows.contained }) }
+    let minute: Option<Minute> = if n.minute.change() is .Some(c) { .Some(Minute {
+        down: purpose(c.to.carried.down - c.from.carried.down, c.to.traced.down - c.from.traced.down, c.to.contained.down - c.from.contained.down)
+        up: purpose(c.to.carried.up - c.from.carried.up, c.to.traced.up - c.from.traced.up, c.to.contained.up - c.from.contained.up)
+    }) } else { .None }
+    Machine { links, minute, quality: n.flows.quality(), since: n.flows.since }
+}
+
+/// A connection through a tunnel can have carried more than the interface under it, which sees it
+/// compressed or later.
+priv fn purpose(whole: u64, apps: u64, containers: u64) -> Purpose {
+    let a = std.num.min(apps, whole)
+    let c = std.num.min(containers, whole - a)
+    Purpose { apps: a, containers: c, untraced: whole - a - c }
 }
 
 priv fn Network.links(mut n: Network, now: u64) -> Vec<Link> needs { std.sys.Fs } {
@@ -61,6 +123,7 @@ priv fn Network.links(mut n: Network, now: u64) -> Vec<Link> needs { std.sys.Fs 
         if t.recent.last() is .Some(last) && (line.count.down < last.down || line.count.up < last.up || line.count.faults < last.faults) {
             t = Tracked { recent: vismon.recent.Recent.over(vismon.collector.RATE_S), faults_before: 0 }
         }
+        if t.recent.last() is .Some(last) { n.carried.down += line.count.down - last.down; n.carried.up += line.count.up - last.up }
         t.recent.push(now, line.count)
         let link = Link { name: line.name.clone(), faults: line.count.faults.saturating_sub(t.faults_before) }
         if t.recent.change() is .Some(c) {

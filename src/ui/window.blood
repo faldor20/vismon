@@ -151,7 +151,7 @@ const UNFOCUSED: std.time.Duration = std.time.millis(5000)
 const HIDDEN: std.time.Duration = std.time.millis(10_000)
 
 /// Opens the window and runs until it closes.
-pub fn run(set: vismon.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, vismon.sampler.Wake, vismon.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, vismon.display.Display } {
+pub fn run(set: vismon.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, vismon.sampler.Wake, vismon.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, vismon.display.Display, vismon.sockets.Sockets } {
     let plans: std.sync.Channel<vismon.sampler.Plan> = std.sync.Channel.unbounded()
     let snapshots: std.sync.Channel<vismon.collector.Snapshot> = std.sync.Channel.unbounded()
     let requests: std.sync.Channel<vismon.icons.Request> = std.sync.Channel.unbounded()
@@ -553,7 +553,7 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
 const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are incomplete. vismon is running inside a sandbox, such as an AppImage's: start it from a normal terminal instead."
 
 /// A part of a bar. `about` explains it in the status line.
-priv struct Segment { name: str, about: str, size: u64, color: ui.Color }
+priv struct Segment { name: str, about: str, size: u64, color: ui.Color, estimated: bool = false }
 
 /// The machine's RAM, swap and CPU. Returns an explanation of whichever part is under the pointer.
 priv fn machine(snap: vismon.collector.Snapshot, load: Vec<vismon.history.Step>, now: u64, st: Styles, mut v: ui.View<Msg>) -> str {

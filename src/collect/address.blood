@@ -1,0 +1,130 @@
+/// Internet addresses, and which of them a connection reaches without leaving the machine.
+namespace vismon.address
+
+/// An IPv6 address as two halves. IPv4 ones are kept as IPv6 writes them, `::ffff:1.2.3.4`, because the
+/// kernel uses either form for the same address.
+@derive(Copy, Eq, Show, std.Hash)
+pub struct Address { pub hi: u64 = 0, pub lo: u64 = 0 }
+
+const MAPPED: u64 = 0xFFFF_0000_0000
+
+/// The first number is in the highest byte.
+pub fn Address.v4(n: u32) -> Address { Address { lo: MAPPED | n.to_u64() } }
+
+priv fn Address.is_v4(a: Address) -> bool { a.hi == 0 && (a.lo >> 32) == (MAPPED >> 32) }
+
+/// As people write it. An IPv6 address gets brackets, so that a port can follow.
+pub fn Address.text(a: Address) -> str {
+    if a.is_v4() { return std.text.join(["${(a.lo >> shift) & 0xFF}" for shift in [24u32, 16, 8, 0]], ".") }
+    let words = [((if n < 4 { a.hi } else { a.lo }) >> (48 - 16 * (n % 4)).to_u32()) & 0xFFFF for n in 0..8u64]
+    // The longest run of zeros is left out, if it's more than one.
+    let from: u64 = 8
+    let most: u64 = 1
+    for start in 0..words.len() {
+        let run: u64 = 0
+        while start + run < words.len() && words[start + run] == 0 { run += 1 }
+        if run > most { from = start; most = run }
+    }
+    if from == 8 { return "[${hex(words, 0, 8)}]" }
+    "[${hex(words, 0, from)}::${hex(words, from + most, 8)}]"
+}
+
+priv fn hex(words: Vec<u64>, from: u64, to: u64) -> str { std.text.join([std.text.fmt_hex_u64(words[n], 1) for n in from..to], ":") }
+
+/// Whether the first `bits` bits are the same.
+priv fn Address.shares(a: Address, b: Address, bits: u32) -> bool {
+    if bits == 0 { return true }
+    if bits <= 64 { return ((a.hi ^ b.hi) >> (64 - bits)) == 0 }
+    a.hi == b.hi && ((a.lo ^ b.lo) >> (128 - bits)) == 0
+}
+
+/// Which addresses are on this machine.
+pub struct Places { priv own: Set<Address> = Set.new(), priv routes: Vec<Route> = [] }
+
+/// `inside` when it leads to a loopback interface, or a bridge that only connects containers or virtual
+/// machines.
+@derive(Copy)
+priv struct Route { to: Address, bits: u32, metric: u64, inside: bool }
+
+pub fn Places.new() -> Places { Places {} }
+
+/// Reads the machine's addresses and routes.
+pub fn Places.read(mut p: Places, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    p.own = Set.new()
+    p.routes.clear()
+    let inside: Map<str, bool> = Map.new()
+    let _ = vismon.file.load("/proc/net/fib_trie", mut buf)
+    let last = Address {}
+    for line in lines(buf) {
+        // Each address is followed by lines that say what it's for.
+        if line.starts_with("|-- ") { last = dotted(line[4..]) }
+        if line.ends_with("host LOCAL") { p.own.insert(last) }
+    }
+    let _ = vismon.file.load("/proc/net/if_inet6", mut buf)
+    for line in lines(buf) { if line.len() >= 32 { p.own.insert(hex_address(line)) } }
+
+    let _ = vismon.file.load("/proc/net/route", mut buf)
+    for line in lines(buf) {
+        let f = fields(line)
+        // The first line is a heading.
+        if f.len() < 8 || f[1] == "Destination" || is_reject(f[3]) { continue }
+        // Both are written as if they were little-endian numbers.
+        let mask = number(f[7]).to_u32()
+        p.routes.push(Route { to: Address.v4(number(f[1]).to_u32().swap_bytes()), bits: 96 + mask.popcount(), metric: std.num.parse_u64(f[6]) ?? 0, inside: stays(f[0], mut inside) })
+    }
+    let _ = vismon.file.load("/proc/net/ipv6_route", mut buf)
+    for line in lines(buf) {
+        let f = fields(line)
+        // Every interface has a route to its own link's addresses, which are only told apart by it.
+        if f.len() < 10 || f[0].len() != 32 || is_reject(f[8]) || f[0].starts_with("fe80") { continue }
+        p.routes.push(Route { to: hex_address(f[0]), bits: number(f[1]).to_u32(), metric: number(f[5]), inside: stays(f[9], mut inside) })
+    }
+}
+
+/// Whether a connection to `a` stays on this machine.
+pub fn Places.holds(p: Places, a: Address) -> bool {
+    if p.own.contains(a) || (a.is_v4() && ((a.lo >> 24) & 0xFF) == 127) || a == LOOPBACK { return true }
+    let best: Option<Route> = .None
+    for r in p.routes {
+        if !a.shares(r.to, r.bits) { continue }
+        let better = if best is .Some(b) { r.bits > b.bits || (r.bits == b.bits && r.metric < b.metric) } else { true }
+        if better { best = .Some(r) }
+    }
+    if best is .Some(r) { r.inside } else { false }
+}
+
+const LOOPBACK: Address = Address { lo: 1 }
+
+/// Whether what goes out through an interface doesn't leave the machine.
+priv fn stays(interface: str, mut known: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    if interface == "lo" { return true }
+    if known.get_cloned(interface) is .Some(answer) { return answer }
+    let answer = std.sys.Fs.exists("/sys/class/net/$interface/bridge") ?? false
+    if answer {
+        for port in std.sys.Fs.list("/sys/class/net/$interface/brif") ?? [] {
+            if std.sys.Fs.exists("/sys/class/net/${port.name}/device") ?? false { answer = false }
+        }
+    }
+    known.insert(interface.clone(), answer)
+    answer
+}
+
+/// `RTF_REJECT`: a route that refuses, rather than leads anywhere.
+priv fn is_reject(flags: str) -> bool { number(flags) & 0x200 != 0 }
+
+priv fn lines(text: [u8]) -> Vec<str> { [line.trim().clone() for line in std.text.from_utf8_lossy(text).split("\n")] }
+priv fn fields(line: str) -> Vec<str> { [f.clone() for f in line.split_whitespace()] }
+
+/// A hexadecimal number.
+priv fn number(text: str) -> u64 {
+    let at: u64 = 0
+    std.bytes.parse_u64(std.bytes.of_str(text), 16, mut at) ?? 0
+}
+
+priv fn hex_address(text: str) -> Address { Address { hi: number(text[..16]), lo: number(text[16..32]) } }
+
+priv fn dotted(text: str) -> Address {
+    let n: u32 = 0
+    for part in text.split(".") { n = (n << 8) | (std.num.parse_u64(part) ?? 0).to_u32() }
+    Address.v4(n)
+}

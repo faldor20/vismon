@@ -1,6 +1,6 @@
 /// Turns `/proc` into snapshots of what every process holds in memory, and of the machine's drives and
-/// interfaces. It needs only a file system, a clock and the list of display clients, so tests run it
-/// on an in-memory `/proc`.
+/// interfaces. It needs only a file system, a clock and lists of sockets, so tests run it on an
+/// in-memory `/proc`.
 ///
 /// Most sources are cheap enough to read every tick. `smaps_rollup` isn't: the kernel walks the
 /// process's page tables for it. Those reads share a time budget, and between them RAM is the last
@@ -56,6 +56,8 @@ pub struct Process {
     pub vram: u64
     /// Absent when neither it nor its unit can be read.
     pub disk: Option<vismon.disk.Use> = .None
+    /// Absent when neither its connections nor its unit's or container's traffic can be told.
+    pub network: Option<vismon.network.Use> = .None
     /// `ram` and `swap` leave out shared file pages, because PSS is denied or not read yet.
     pub partial: bool
 }
@@ -115,6 +117,8 @@ pub struct Snapshot {
     pub unit_disk: Option<vismon.disk.Unit> = .None
     pub disk: vismon.disk.Machine = vismon.disk.Machine {}
     pub network: vismon.network.Machine = vismon.network.Machine {}
+    /// Every connection with a known owner, on the Network page.
+    pub connections: Vec<vismon.network.Connection> = []
     pub processes: Vec<Process>
 }
 
@@ -234,7 +238,7 @@ pub fn find_compositor(name: str) -> Option<u32> needs { std.sys.Env, std.sys.Un
 
 /// Reads one snapshot. `budget` is the average time a tick may spend on PSS; whatever it leaves out
 /// is estimated.
-pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration) -> Snapshot needs { std.sys.Fs, std.sys.Clock, vismon.display.Display } {
+pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration) -> Snapshot needs { std.sys.Fs, std.sys.Clock, vismon.display.Display, vismon.sockets.Sockets } {
     let now = std.sys.Clock.now()
     let full = due(c.full_scan_at, now, FULL_RESCAN_NS)
     let scan: Scan = if full { .Full } else if due(c.scanned_at, now, RESCAN_NS) { .Changed } else { .New }
@@ -270,7 +274,10 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     let disk = c.disk.machine(now, rescanned)
     if rescanned || focus.on(.Disk) { c.disk.read(members, now, rescanned) }
     disk.since = c.disk.since()
-    let processes = [vismon.collector.Process { disk: c.disk.used(p.key), ..p.report() } for p in procs]
+    c.network.follow()
+    if rescanned || focus.on(.Network) { c.measure_network(mut procs, members, now, scan) }
+    let network = c.network.machine(now, rescanned)
+    let processes = [vismon.collector.Process { disk: c.disk.used(p.key), network: c.network.used(p.key), ..p.report() } for p in procs]
     let zswap_attributed: u64 = 0
     for p in processes { zswap_attributed += p.zswap }
     let own: u64 = 0
@@ -297,12 +304,25 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
         sandboxed: refused * 2 > own
         compositor: c.compositor
         disk
-        network: c.network.machine(now, rescanned)
+        network
+        connections: if focus.on(.Network) { c.network.connections() } else { [] }
         processes
     }
     c.known.clear()
     for p in move procs { c.known.insert(p.key.pid, move p) }
     move snap
+}
+
+priv fn Collector.measure_network(mut c: Collector, mut procs: Vec<Tracked>, members: Vec<vismon.units.Member>, now: u64, scan: Scan) needs { std.sys.Fs, vismon.sockets.Sockets } {
+    let held: Map<Key, Vec<u64>> = Map.new()
+    for p in procs { if p.readable() { held.insert(p.key, p.sockets.clone()) } }
+    let wanted = c.network.list(members, held, scan)
+    for p in mut procs {
+        let all = wanted.get_cloned(p.cgroup) ?? continue
+        c.scan_descriptors(mut p, if all { .Full } else { .Changed })
+        if p.readable() { held.insert(p.key, p.sockets.clone()) }
+    }
+    c.network.read(members, held, now, scan)
 }
 
 priv fn Collector.measure_load(mut c: Collector, mut machine: System) needs { std.sys.Fs } {
@@ -317,11 +337,12 @@ priv fn Collector.measure_load(mut c: Collector, mut machine: System) needs { st
 }
 
 /// When a page's processes were last measured.
-pub fn Collector.read_at(c: Collector, page: Page) -> Option<u64> { match page { .Memory => .None, .Disk | .Network => c.disk.read_at() } }
+pub fn Collector.read_at(c: Collector, page: Page) -> Option<u64> { match page { .Memory => .None, .Disk => c.disk.read_at(), .Network => c.network.read_at() } }
 
-/// Which processes' descriptors to look through.
+/// How much to look at again of what seldom changes, such as descriptors: that of processes that are
+/// new, or whose descriptor count changed too, or of all.
 @derive(Copy, Eq)
-priv enum Scan { New, Changed, Full }
+pub enum Scan { New, Changed, Full }
 
 priv fn due(last: Option<u64>, now: u64, every: u64) -> bool { if last is .Some(at) { now - at >= every } else { true } }
 
@@ -550,6 +571,9 @@ priv fn Collector.group_of(mut c: Collector, path: str, mut groups: Vec<Group>, 
     found
 }
 
+/// Whether its descriptors can be followed.
+priv fn Tracked.readable(p: Tracked) -> bool { p.gpu_paths.is_some() }
+
 /// The cgroup of the process's unit.
 priv fn Tracked.unit_path(p: Tracked) -> Option<str> {
     if p.unit.is_empty() { return .None }
@@ -580,7 +604,7 @@ priv fn Tracked.report(p: Tracked) -> Process {
         swap: m.swap
         // `swap` can have fallen since the pool was shared out.
         zswap: std.num.min(p.zswap, m.swap)
-        gpu: if p.gpu_paths.is_some() { .Some(p.gpu.ram) } else { .None }
+        gpu: if p.readable() { .Some(p.gpu.ram) } else { .None }
         gpu_purgeable: p.gpu.purgeable
         vram: p.gpu.vram
         partial: p.pss.is_none()

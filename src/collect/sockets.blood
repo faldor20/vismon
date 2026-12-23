@@ -1,0 +1,108 @@
+/// The machine's TCP connections, as the kernel counts them. It needs no privileges to list those of
+/// all users, but only knows the ones in vismon's own network namespace.
+namespace vismon.sockets
+
+/// Counters start when the connection is made, and times are microseconds.
+@derive(Copy, Eq, Show)
+pub struct Socket {
+    /// The kernel's name for it, which is never used again.
+    pub cookie: u64 = 0
+    /// Matches the descriptors of the processes that hold it, and is 0 once none does.
+    pub inode: u64 = 0
+    /// The inode of the directory of the cgroup it was made in.
+    pub cgroup: u64 = 0
+    pub remote: vismon.address.Address = vismon.address.Address {}
+    pub port: u16 = 0
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    /// The part of `sent` that was sent again.
+    pub resent: u64 = 0
+    pub round_trip: u32 = 0
+    pub best_round_trip: u32 = 0
+    /// Bytes received that the program hasn't read yet.
+    pub unread: u32 = 0
+    /// How long there was something to send, and how much of that was spent waiting for the other end
+    /// to make room, or for this program to fill its buffer.
+    pub sending: u64 = 0
+    pub held_by_peer: u64 = 0
+    pub held_by_buffer: u64 = 0
+}
+
+pub service Sockets default Sockets.Kernel {
+    /// Every connection, or nothing when the kernel won't list them.
+    fn list() -> Option<Vec<Socket>>
+    /// Starts to notice connections that close. Returns what `closed` needs.
+    fn listen() -> Option<i32>
+    /// Connections that closed since the last call, with their final counters but no inode. Some can be
+    /// missing.
+    fn closed(listener: i32) -> Vec<Socket>
+}
+
+pub layer Sockets.Kernel: Sockets needs { vismon.netlink.Netlink } {
+    fn list() -> Option<Vec<Socket>> { (try ask()).ok() }
+    fn listen() -> Option<i32> { (try vismon.netlink.listen(CLOSED)).ok() }
+    fn closed(listener: i32) -> Vec<Socket> {
+        let out: Vec<Socket> = []
+        vismon.netlink.heard(listener) { raw => if parse(raw) is .Some(s) { out.push(s) } }
+        move out
+    }
+}
+
+/// `SKNLGRP_INET_TCP_DESTROY` and `SKNLGRP_INET6_TCP_DESTROY`, groups 1 and 3.
+const CLOSED: u32 = 0b101
+const AF_INET: u8 = 2
+const AF_INET6: u8 = 10
+const TCP: u8 = 6
+/// Every state but `TIME_WAIT`, `LISTEN` and `NEW_SYN_RECV`, which have nothing to count.
+const STATES: u32 = 0xBBE
+
+/// Where an `inet_diag_msg` ends and its attributes begin.
+const FIXED: u64 = 72
+const TCP_INFO: u16 = 2
+const CGROUP: u16 = 21
+/// Asks for `TCP_INFO`. The cgroup comes without asking.
+const WITH_INFO: u8 = 0b10
+/// As far into `tcp_info` as the counters go, since Linux 4.19.
+const INFO: u64 = 216
+
+priv fn ask() -> Vec<Socket> needs { vismon.netlink.Netlink } fails { std.os.Errno } {
+    let out: Vec<Socket> = []
+    for family in [AF_INET, AF_INET6] {
+        let question = std.bytes.Bytes.new()
+        // The fourth byte is padding.
+        for b in [family, TCP, WITH_INFO, 0] { question.push_byte(b) }
+        question.push_u32_le(STATES)
+        // Any address, port, interface and cookie.
+        for _ in 0..12 { question.push_u32_le(0) }
+        vismon.netlink.list(question) { raw => if parse(raw) is .Some(s) { out.push(s) } }?
+    }
+    move out
+}
+
+/// Nothing for a socket the kernel gives no counters of.
+priv fn parse(raw: [u8]) -> Option<Socket> {
+    if raw.len() < FIXED { return .None }
+    let s = Socket {
+        remote: if raw[0] == AF_INET { vismon.address.Address.v4(std.bytes.load_u32_be(raw, 24)) } else { vismon.address.Address { hi: std.bytes.load_u64_be(raw, 24), lo: std.bytes.load_u64_be(raw, 32) } }
+        port: std.bytes.load_u16_be(raw, 6)
+        cookie: std.bytes.load_u64_le(raw, 44)
+        unread: std.bytes.load_u32_le(raw, 56)
+        inode: std.bytes.load_u32_le(raw, 68).to_u64()
+    }
+    let counted = false
+    vismon.netlink.attributes(raw, FIXED) { kind, body =>
+        if kind == CGROUP && body.len() >= 8 { s.cgroup = std.bytes.load_u64_le(body, 0) }
+        if kind == TCP_INFO && body.len() >= INFO {
+            counted = true
+            s.round_trip = std.bytes.load_u32_le(body, 68)
+            s.received = std.bytes.load_u64_le(body, 128)
+            s.best_round_trip = std.bytes.load_u32_le(body, 148)
+            s.sending = std.bytes.load_u64_le(body, 168)
+            s.held_by_peer = std.bytes.load_u64_le(body, 176)
+            s.held_by_buffer = std.bytes.load_u64_le(body, 184)
+            s.sent = std.bytes.load_u64_le(body, 200)
+            s.resent = std.bytes.load_u64_le(body, 208)
+        }
+    }
+    if counted { .Some(s) } else { .None }
+}

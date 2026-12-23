@@ -1,0 +1,98 @@
+/// Asks the kernel for its sockets, through `NETLINK_SOCK_DIAG`. `display` lists Unix sockets with it,
+/// and `sockets` TCP ones.
+namespace vismon.netlink
+
+pub shareable extern service Netlink {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn bind(fd: i32, address: [u8]) -> i32 fails { std.os.Errno } = "bind";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+const AF_NETLINK: i32 = 16
+const NETLINK_SOCK_DIAG: i32 = 4
+const DONE: u16 = 3
+const ERROR: u16 = 2
+const SOCK_DIAG_BY_FAMILY: u16 = 20
+/// `NLM_F_REQUEST | NLM_F_DUMP`
+const DUMP: u16 = 0x301
+const DONT_WAIT: i32 = 0x40
+const ENOBUFS: i32 = 105
+
+const HEADER: u64 = 16
+/// The kernel never puts more than this in one datagram of a dump.
+const DATAGRAM: u64 = 32 * 1024
+
+/// Sends `question`, and hands each socket of the answer to `each`, as the kernel wrote it.
+pub fn list(question: [u8], each: |[u8]|) needs { Netlink } fails { std.os.Errno } {
+    let fd = Netlink.socket(AF_NETLINK, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, NETLINK_SOCK_DIAG)?
+    defer Netlink.close(fd)
+    let request = std.bytes.Bytes.new()
+    request.push_u32_le((HEADER + question.len()).to_u32())
+    request.push_u16_le(SOCK_DIAG_BY_FAMILY)
+    request.push_u16_le(DUMP)
+    // Sequence and port.
+    for word in [0u32, 0] { request.push_u32_le(word) }
+    for b in question { request.push_byte(b) }
+    let _ = Netlink.send(fd, request, 0)?
+
+    let buf = std.bytes.Bytes.new()
+    buf.resize(DATAGRAM, 0)
+    loop {
+        let n = Netlink.recv(fd, mut buf, 0)?.to_u64()
+        let more = n > 0 && sockets(buf.view_range(0, n), { socket => each(socket) })
+        if !more { return () }
+    }
+}
+
+/// Starts listening for sockets that close. Bit N of `groups` stands for the kernel's multicast group
+/// N + 1. Returns the descriptor for `heard`.
+pub fn listen(groups: u32) -> i32 needs { Netlink } fails { std.os.Errno } {
+    let fd = Netlink.socket(AF_NETLINK, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, NETLINK_SOCK_DIAG)?
+    let address = std.bytes.Bytes.new()
+    // Family with padding, and a port the kernel is to choose.
+    for word in [AF_NETLINK.to_u32(), 0, groups] { address.push_u32_le(word) }
+    let _ = try { Netlink.bind(fd, address)? } catch { e => { let _ = Netlink.close(fd); fail e } }
+    fd
+}
+
+/// Hands every message that has come in to `each`, without waiting for more.
+pub fn heard(fd: i32, each: |[u8]|) needs { Netlink } {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(DATAGRAM, 0)
+    loop {
+        // Losing some to a full buffer is reported once, and the ones after it are still there.
+        let n = try { Netlink.recv(fd, mut buf, DONT_WAIT)? } catch { std.os.Errno { code } => if code == ENOBUFS { continue } else { return () } }
+        if n <= 0 { return () }
+        let _ = sockets(buf.view_range(0, n.to_u64())) { socket => each(socket) }
+    }
+}
+
+/// Splits a datagram into its sockets. Returns whether more datagrams of the same answer are to come.
+pub fn sockets(datagram: [u8], each: |[u8]|) -> bool {
+    let at: u64 = 0
+    while at + HEADER <= datagram.len() {
+        let len = std.bytes.load_u32_le(datagram, at).to_u64()
+        let kind = std.bytes.load_u16_le(datagram, at + 4)
+        if kind == DONE || kind == ERROR || len < HEADER || at + len > datagram.len() { return false }
+        each(datagram[at + HEADER..at + len])
+        at += aligned(len)
+    }
+    true
+}
+
+/// Hands each attribute of a socket to `each`, by its kind. They follow a part of fixed length.
+pub fn attributes(socket: [u8], fixed: u64, each: |u16, [u8]|) {
+    let at = fixed
+    while at + 4 <= socket.len() {
+        let len = std.bytes.load_u16_le(socket, at).to_u64()
+        // The top two bits are flags.
+        let kind = std.bytes.load_u16_le(socket, at + 2) & 0x3FFF
+        if len < 4 || at + len > socket.len() { return () }
+        each(kind, socket[at + 4..at + len])
+        at += aligned(len)
+    }
+}
+
+priv fn aligned(len: u64) -> u64 { (len + 3) / 4 * 4 }

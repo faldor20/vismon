@@ -135,8 +135,10 @@ pub struct History {
     priv began: u64 = 0
     /// The first tick of the minute that hasn't ended.
     priv minute_from: u64 = 0
-    /// Whether processes' disk use has ever been read over some time. It isn't on every tick.
+    /// Whether processes' disk and network use have ever been read over some time. They aren't on every
+    /// tick.
     priv reads_disk: bool = false
+    priv reads_network: bool = false
 }
 
 pub fn History.new() -> History { History {} }
@@ -158,8 +160,12 @@ pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: v
         if forest.below(i) > 0 && !t.has_total() { t.total = h.series(tick) }
         if forest.below(i) > 0 || t.has_total() { t.total.ticks.push(pack(forest.total(i))) }
         if snap.disk.since is .Some(since) {
-            h.fill(mut t.own, since) { mut r => put(own.disk, mut r) }
-            h.fill(mut t.total, since) { mut r => put(forest.total(i).disk, mut r) }
+            h.fill(mut t.own, since) { mut r => put_disk(own.disk, mut r) }
+            h.fill(mut t.total, since) { mut r => put_disk(forest.total(i).disk, mut r) }
+        }
+        if snap.network.since is .Some(since) {
+            h.fill(mut t.own, since) { mut r => put_network(own.network, mut r) }
+            h.fill(mut t.total, since) { mut r => put_network(forest.total(i).network, mut r) }
         }
         h.tracks.insert(key, move t)
     }
@@ -169,12 +175,17 @@ pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: v
 
     // A minute can only be summed up once the readings that cover it are in.
     h.reads_disk = h.reads_disk || snap.disk.since.is_some()
-    let waiting = h.reads_disk && snap.disk.since.is_none()
+    h.reads_network = h.reads_network || snap.network.since.is_some()
+    let waiting = (h.reads_disk && snap.disk.since.is_none()) || (h.reads_network && snap.network.since.is_none())
     if snap.at - h.minute_began() >= MINUTE_NS && !waiting { h.end_minute() }
 }
 
-priv fn put(use: Option<vismon.disk.Use>, mut r: Packed) {
+priv fn put_disk(use: Option<vismon.disk.Use>, mut r: Packed) {
     if use is .Some(d) { r.read = pack_rate(d.read_now); r.write = pack_rate(d.write_now) }
+}
+
+priv fn put_network(use: Option<vismon.network.Use>, mut r: Packed) {
+    if use is .Some(n) { r.down = pack_rate(n.down_now); r.up = pack_rate(n.up_now) }
 }
 
 /// Changes the rates of every tick that ended after `since`. Processes aren't read on every tick, and

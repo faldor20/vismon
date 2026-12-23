@@ -1,6 +1,6 @@
 namespace vismon.tree
 
-priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None, disk: Option<vismon.disk.Use> = .None }
+priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None, disk: Option<vismon.disk.Use> = .None, network: Option<vismon.network.Use> = .None }
 
 priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snapshot {
     let processes: Vec<vismon.collector.Process> = []
@@ -8,7 +8,7 @@ priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snap
         processes.push(vismon.collector.Process {
             key: vismon.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
             ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, own: true, threads: 1
-            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none(), disk: f.disk
+            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none(), disk: f.disk, network: f.network
         })
     }
     vismon.collector.Snapshot {
@@ -124,6 +124,21 @@ test "disk use adds up over what can be read, and what can't sorts after what do
     assert r[2].usage.disk.is_none()
     let apart = arrange(s, Choice { sort: .Disk, headline: .Disk, rollup: false }, mut order, false)
     assert [x.key.pid for x in apart] == [20, 10, 30] && apart[1].hidden == .Some(8)
+}
+
+test "network use adds up, and what a container can't tell stays blank" {
+    let s = snap([
+        Fake { pid: 10, network: .Some(vismon.network.Use { down: .Some(5), up: .Some(1), total_down: 50, local: .Some(2), connections: .Some(3) }) }
+        Fake { pid: 11, ppid: 10, network: .Some(vismon.network.Use { down: .Some(7), up: .Some(0), total_down: 70, partial: true }) }
+        Fake { pid: 20, network: .Some(vismon.network.Use { down: .Some(9), up: .Some(0) }) }, Fake { pid: 30 }
+    ], .None)
+    let order = Order {}
+    let r = arrange(s, Choice { sort: .Network }, mut order, false)
+    assert [x.key.pid for x in r] == [10, 20, 30]
+    let n = r[0].usage.network ?? vismon.network.Use {}
+    assert n.rate() == .Some(13) && n.total_down == 120 && n.local == .Some(2) && n.connections == .Some(3) && n.partial
+    assert n.quality.latency().is_none() && r[2].usage.network.is_none()
+    assert [x.key.pid for x in arrange(s, Choice { sort: .Connections }, mut order, false)] == [10, 20, 30]
 }
 
 priv fn ten_first(s: vismon.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }

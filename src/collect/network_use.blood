@@ -1,0 +1,518 @@
+/// Whose traffic it is. A connection belongs to one process, and its counters are charged to that one
+/// as they grow. A container has a network of its own, where the connections can't be seen, so what
+/// its interfaces carry is charged to its first process instead.
+namespace vismon.network
+
+/// Rates are bytes a second, as for `Link`.
+@derive(Copy, std.Json)
+pub struct Use {
+    pub down: Option<u64> = .None
+    pub up: Option<u64> = .None
+    /// Since the last reading, for the graph.
+    pub down_now: Option<u64> = .None
+    pub up_now: Option<u64> = .None
+    /// Bytes since vismon started.
+    pub total_down: u64 = 0
+    pub total_up: u64 = 0
+    /// Both ways, over connections that stay on this machine. They count nowhere else. This and the rest
+    /// is absent for a container.
+    pub local: Option<u64> = .None
+    pub connections: Option<u64> = .None
+    pub quality: Quality = Quality {}
+    /// Its unit's or its container's, because its own connections can't be seen.
+    pub partial: bool = false
+}
+
+/// How well connections that leave the machine do, as sums, so that those of several processes add up.
+@derive(Copy, std.Json)
+pub struct Quality {
+    /// Round trips in milliseconds, times `weight`: how much each connection carried lately.
+    delay: f64 = 0.0
+    weight: f64 = 0.0
+    /// Bytes in the last minute.
+    sent: u64 = 0
+    resent: u64 = 0
+}
+
+/// The average round trip, in milliseconds.
+pub fn Quality.latency(q: Quality) -> Option<f64> { if q.weight > 0.0 { .Some(q.delay / q.weight) } else { .None } }
+
+/// The percentage of what was sent that had to be sent again.
+pub fn Quality.resends(q: Quality) -> Option<f64> { if q.sent > 0 { .Some(100.0 * q.resent.to_f64() / q.sent.to_f64()) } else { .None } }
+
+priv fn Quality.add(a: Quality, b: Quality) -> Quality { Quality { delay: a.delay + b.delay, weight: a.weight + b.weight, sent: a.sent + b.sent, resent: a.resent + b.resent } }
+
+/// Both ways together.
+pub fn Use.rate(u: Use) -> Option<u64> { sum([u.down, u.up]) }
+
+pub fn Use.add(a: Use, b: Use) -> Use {
+    Use {
+        down: sum([a.down, b.down]), up: sum([a.up, b.up]), down_now: sum([a.down_now, b.down_now]), up_now: sum([a.up_now, b.up_now])
+        total_down: a.total_down + b.total_down, total_up: a.total_up + b.total_up
+        local: sum([a.local, b.local]), connections: sum([a.connections, b.connections]), quality: a.quality.add(b.quality), partial: a.partial || b.partial
+    }
+}
+
+/// What keeps a connection from being faster.
+@derive(Copy, Eq, std.Json, Show)
+pub enum Holdup {
+    Nothing
+    /// The program doesn't read what has come in.
+    Program
+    /// The other end has no room for more.
+    Peer
+    /// The program's buffer is too small to keep the connection busy.
+    Buffer
+    Network
+}
+
+/// One of a process's connections. Rates are bytes a second over the last 10 s.
+@derive(std.Json)
+pub struct Connection {
+    pub id: u64
+    pub owner: vismon.collector.Key
+    /// The address and port of the other end.
+    pub remote: str
+    pub local: bool
+    pub down: Option<u64>
+    pub up: Option<u64>
+    /// Milliseconds.
+    pub latency: Option<f64>
+    pub best_latency: Option<f64>
+    /// The percentage of what was sent in the last minute that had to be sent again.
+    pub resent: Option<f64>
+    pub holdup: Holdup
+}
+
+/// Bytes since vismon started. `local` counts both ways, and the last two leave local ones out.
+@derive(Copy)
+priv struct Tally { down: u64 = 0, up: u64 = 0, local: u64 = 0, sent: u64 = 0, resent: u64 = 0 }
+
+const RECENT_S: u64 = vismon.collector.RATE_S
+const MINUTE_S: u64 = 60
+/// How long a connection's bytes wait for its owner to be found. After that they are untraced.
+const PATIENCE_NS: u64 = 10_000_000_000
+/// How often to look for the holder of a socket: first where a process has opened or closed something,
+/// then in every process of its cgroup, in case it has closed as many descriptors as it opened.
+const TRIES: u32 = 2
+
+/// What a process, a unit or a container is charged with.
+priv struct Flow {
+    total: Tally = Tally {}
+    recent: vismon.recent.Recent<Tally> = vismon.recent.Recent.over(RECENT_S)
+    minute: vismon.recent.Recent<Tally> = vismon.recent.Recent.over(MINUTE_S)
+    connections: u64 = 0
+    delay: f64 = 0.0
+    weight: f64 = 0.0
+}
+
+/// One that started since the reading at `born`, if there is one, had done nothing then.
+priv fn Flow.new(born: Option<u64>) -> Flow {
+    let f = Flow {}
+    if born is .Some(at) { f.push(at) }
+    move f
+}
+
+priv fn Flow.push(mut f: Flow, now: u64) {
+    f.recent.push(now, f.total)
+    f.minute.push(now, f.total)
+}
+
+priv enum Owner { Nobody, Process { key: vismon.collector.Key }, Unit { path: str } }
+
+priv struct Followed {
+    socket: vismon.sockets.Socket
+    /// How far its counters have been charged to somebody.
+    charged: vismon.sockets.Socket
+    local: bool
+    owner: Owner = .Nobody
+    /// Since when it has had no owner.
+    waiting: u64
+    /// Missing from the last list.
+    missed: bool = false
+    /// Its own traffic, whoever is charged with it.
+    flow: Flow
+    holdup: Holdup = .Nothing
+}
+
+/// A network namespace other than vismon's.
+priv struct Container {
+    /// What its interfaces had carried at the last reading.
+    last: Map<str, vismon.procfs.LinkCount> = Map.new()
+    flow: Flow
+}
+
+/// Which namespace a process is in, as the inode of its `net/dev`. It can still move while it's new.
+@derive(Copy)
+priv struct Space { inode: u64, settled: bool = false }
+
+/// The processes' part of `Network`.
+struct Flows {
+    processes: Map<vismon.collector.Key, Flow> = Map.new()
+    /// Processes whose own connections can be told.
+    readable: Set<vismon.collector.Key> = Set.new()
+    units: Map<str, Flow> = Map.new()
+    containers: Map<u64, Container> = Map.new()
+    /// The unit or container that each first process stands for.
+    unit_leaders: Map<vismon.collector.Key, str> = Map.new()
+    container_leaders: Map<vismon.collector.Key, u64> = Map.new()
+    /// By cookie.
+    connections: Map<u64, Followed> = Map.new()
+    /// The last list the kernel gave, until it has been charged.
+    listed: Option<Vec<vismon.sockets.Socket>> = .None
+    /// How often each socket's holder has been looked for in vain.
+    tries: Map<u64, u32> = Map.new()
+    spaces: Map<vismon.collector.Key, Space> = Map.new()
+    /// The inodes of cgroups' directories.
+    cgroups: Map<str, u64> = Map.new()
+    places: vismon.address.Places = vismon.address.Places.new()
+    listener: Option<i32> = .None
+    /// Everything that left or entered the machine and could be charged, by connection or container.
+    traced: Tally = Tally {}
+    contained: Tally = Tally {}
+    read_at: Option<u64> = .None
+    /// The reading before, if there was one this tick.
+    since: Option<u64> = .None
+}
+
+/// Lists the connections. Returns the cgroups in which to look for the holders of some, and whether to
+/// look in every process there.
+fn Flows.list(mut f: Flows, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, scan: vismon.collector.Scan) -> Map<str, bool> needs { std.sys.Fs, vismon.sockets.Sockets } {
+    if f.listener.is_none() { f.listener = vismon.sockets.Sockets.listen() }
+    f.listed = vismon.sockets.Sockets.list()
+    if !(scan is .New) { f.cgroups = Map.new() }
+    if scan is .Full { f.tries = Map.new() }
+    let out: Map<str, bool> = Map.new()
+    let found: Set<u64> = Set.new()
+    let seen: Map<u64, str> = Map.new()
+    for m in members {
+        if held.get_view(m.key) is .Some(inodes) {
+            for i in inodes[..] { found.insert(i) }
+            let id = f.cgroup(m.cgroup)
+            if id != 0 && !seen.contains(id) { seen.insert(id, m.cgroup.clone()) }
+        }
+    }
+    for s in f.listed ?? [] {
+        if s.inode == 0 || found.contains(s.inode) { continue }
+        let tried = f.tries.get_cloned(s.inode) ?? 0
+        let path = seen.get_cloned(s.cgroup) ?? continue
+        if tried >= TRIES { continue }
+        f.tries.insert(s.inode, tried + 1)
+        out.insert(path.clone(), tried + 1 == TRIES || (out.get_cloned(path) ?? false))
+    }
+    move out
+}
+
+priv fn Flows.cgroup(mut f: Flows, path: str) -> u64 needs { std.sys.Fs } {
+    if f.cgroups.get_cloned(path) is .Some(known) { return known }
+    let id = inode(vismon.units.directory(path))
+    f.cgroups.insert(path.clone(), id)
+    id
+}
+
+/// 0 when there's no such file.
+priv fn inode(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.inode } else { 0 } }
+
+/// Charges what connections and containers have carried since the last reading. `list` comes before it.
+fn Flows.read(mut f: Flows, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, now: u64, scan: vismon.collector.Scan, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let before = f.read_at
+    if !(scan is .New) { f.places.read(mut buf) }
+    f.measure_containers(members, before, now, scan, mut buf)
+    f.follow(members, held, before)
+    if move f.listed.take() is .Some(sockets) { f.settle(sockets, members, held, before, now) } else { f.readable = Set.new(); f.unit_leaders.clear() }
+    f.count(now)
+    f.since = before
+    f.read_at = .Some(now)
+}
+
+/// Charges what connections that have closed since the last call still carried. Needed on every tick, or
+/// the kernel's queue of them overflows.
+fn Flows.finish(mut f: Flows) needs { vismon.sockets.Sockets } {
+    f.since = .None
+    let listener = f.listener ?? return ()
+    for s in vismon.sockets.Sockets.closed(listener) {
+        // One that was never listed has no known owner.
+        let t = move f.connections.remove(s.cookie) ?? continue
+        f.charge(t.owner, t.local, t.charged, s)
+    }
+}
+
+/// Keeps an account for each process whose connections can be told, and for each unit where none can.
+priv fn Flows.follow(mut f: Flows, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, before: Option<u64>) {
+    let old = std.mem.take(mut f.processes)
+    f.readable = Set.new()
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let known: Set<str> = Set.new()
+    for i in 0..members.len() {
+        let m = members[i]
+        let flow = move old.remove(m.key) ?? Flow.new(before)
+        f.processes.insert(m.key, move flow)
+        // The kernel doesn't list a container's connections.
+        if f.container_of(m.key) != 0 { continue }
+        if held.contains(m.key) { f.readable.insert(m.key); known.insert(m.cgroup.clone()) }
+        if !(groups.modify(m.cgroup) { mut g => g.push(i) }) { groups.insert(m.cgroup.clone(), [i]) }
+    }
+    let units = std.mem.take(mut f.units)
+    f.unit_leaders.clear()
+    for path in groups.keys() {
+        if known.contains(path) || path.len() < 2 { continue }
+        let group = groups.get_cloned(path) ?? continue
+        f.unit_leaders.insert(members[vismon.units.first(members, group)].key, path.clone())
+        f.units.insert(path.clone(), move units.remove(path) ?? Flow.new(before))
+    }
+}
+
+/// The namespace of the container that a process is in, or 0 for none.
+priv fn Flows.container_of(f: Flows, key: vismon.collector.Key) -> u64 {
+    if f.spaces.get_cloned(key) is .Some(s) && f.containers.contains(s.inode) { s.inode } else { 0 }
+}
+
+/// Charges each connection's growth to its owner.
+priv fn Flows.settle(mut f: Flows, sockets: Vec<vismon.sockets.Socket>, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>, before: Option<u64>, now: u64) needs { std.sys.Fs } {
+    let owners = f.owners(sockets, members, held)
+    let old = std.mem.take(mut f.connections)
+    for s in sockets {
+        let known = move old.remove(s.cookie)
+        let is_new = known.is_none()
+        // The first list can't tell when anything on it was carried.
+        let t = if move known is .Some(k) { move k } else { Followed {
+            socket: s, local: f.places.holds(s.remote), waiting: now, flow: Flow.new(before)
+            charged: if before.is_some() { vismon.sockets.Socket {} } else { s }
+        } }
+        t.owner = owners.of(s, std.mem.replace(mut t.owner, .Nobody))
+        if !(t.owner is .Nobody) { t.waiting = now }
+        if !(t.owner is .Nobody) || now - t.waiting >= PATIENCE_NS {
+            f.charge(t.owner, t.local, t.charged, s)
+            t.charged = s
+        }
+        let last = if is_new && before.is_some() { vismon.sockets.Socket {} } else { t.socket }
+        t.flow.total = t.flow.total.plus(growth(last, s, t.local))
+        t.flow.push(now)
+        t.holdup = if before is .Some(at) && !is_new { holdup(t.socket, s, now - at) } else { .Nothing }
+        t.socket = s
+        t.missed = false
+        f.connections.insert(s.cookie, move t)
+    }
+    // A list can miss one that's there, and one that closed is still to be heard of.
+    for cookie in old.keys() {
+        let t = move old.remove(cookie) ?? continue
+        if t.missed { continue }
+        t.missed = true
+        f.connections.insert(cookie, move t)
+    }
+}
+
+/// Who can own the listed sockets: the processes that hold each inode, oldest first, and the units that
+/// stand for each cgroup.
+priv struct Owners { holders: Map<u64, Vec<vismon.collector.Key>>, units: Map<u64, str> }
+
+priv fn Flows.owners(mut f: Flows, sockets: Vec<vismon.sockets.Socket>, members: Vec<vismon.units.Member>, held: Map<vismon.collector.Key, Vec<u64>>) -> Owners needs { std.sys.Fs } {
+    let holders: Map<u64, Vec<vismon.collector.Key>> = Map.new()
+    for s in sockets { if s.inode != 0 { holders.insert(s.inode, []) } }
+    let order = [m.key for m in members]
+    order.sort_by { a, b => a.start.cmp(b.start).then(a.pid.cmp(b.pid)) }
+    for key in order {
+        if held.get_view(key) is .Some(inodes) { for i in inodes[..] { holders.modify(i) { mut keys => keys.push(key) } } }
+    }
+    let units: Map<u64, str> = Map.new()
+    for path in f.units.keys() { units.insert(f.cgroup(path), path.clone()) }
+    units.remove(0)
+    Owners { holders: move holders, units: move units }
+}
+
+/// An owner keeps its connection for as long as it holds it, whoever else does. The kernel forgets who
+/// held a connection when the last of them closes it, while it may still be sending.
+priv fn Owners.of(all: Owners, s: vismon.sockets.Socket, move last: Owner) -> Owner {
+    if s.inode == 0 { return move last }
+    let keys = all.holders.get_cloned(s.inode) ?? []
+    if last is .Process { key } && keys.contains(key) { return .Process { key } }
+    if !keys.is_empty() { return .Process { key: keys[0] } }
+    if all.units.get_cloned(s.cgroup) is .Some(path) { .Unit { path: move path } } else { .Nobody }
+}
+
+priv fn growth(from: vismon.sockets.Socket, to: vismon.sockets.Socket, local: bool) -> Tally {
+    let down = to.received.saturating_sub(from.received)
+    let up = to.sent.saturating_sub(from.sent)
+    if local { Tally { local: down + up } } else { Tally { down, up, sent: up, resent: to.resent.saturating_sub(from.resent) } }
+}
+
+priv fn Tally.plus(a: Tally, b: Tally) -> Tally { Tally { down: a.down + b.down, up: a.up + b.up, local: a.local + b.local, sent: a.sent + b.sent, resent: a.resent + b.resent } }
+
+priv fn Flows.charge(mut f: Flows, owner: Owner, local: bool, from: vismon.sockets.Socket, to: vismon.sockets.Socket) {
+    let grown = growth(from, to, local)
+    // A process that has exited has no account any more, but it's still known whose traffic it was.
+    match owner {
+        .Process { key } => { let _ = f.processes.modify(key) { mut x => x.total = x.total.plus(grown) } }
+        .Unit { path } => { let _ = f.units.modify(path) { mut x => x.total = x.total.plus(grown) } }
+        .Nobody => return ()
+    }
+    f.traced = f.traced.plus(grown)
+}
+
+/// What held a connection back between two readings `ns` apart.
+fn holdup(a: vismon.sockets.Socket, b: vismon.sockets.Socket, ns: u64) -> Holdup {
+    let sending = b.sending.saturating_sub(a.sending)
+    if a.unread > 0 && b.unread > 0 { return .Program }
+    if 2 * b.held_by_peer.saturating_sub(a.held_by_peer) > sending { return .Peer }
+    if 2 * b.held_by_buffer.saturating_sub(a.held_by_buffer) > sending { return .Buffer }
+    if 2 * sending * 1000 > ns { return .Network }
+    .Nothing
+}
+
+/// Charges each container with what its interfaces have carried.
+priv fn Flows.measure_containers(mut f: Flows, members: Vec<vismon.units.Member>, before: Option<u64>, now: u64, scan: vismon.collector.Scan, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let own = inode("/proc/self/net/dev")
+    let last = std.mem.take(mut f.spaces)
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..members.len() {
+        let key = members[i].key
+        let known = last.get_cloned(key)
+        let settling = known is .Some(k) && !k.settled && !(scan is .New)
+        let s = if known is .Some(k) && !settling && !(scan is .Full) { k } else { Space { inode: inode("/proc/${key.pid}/net/dev"), settled: known.is_some() } }
+        f.spaces.insert(key, s)
+        if s.inode == own || s.inode == 0 { continue }
+        if !(groups.modify(s.inode) { mut g => g.push(i) }) { groups.insert(s.inode, [i]) }
+    }
+    let old = std.mem.take(mut f.containers)
+    f.container_leaders.clear()
+    for space in groups.keys() {
+        let group = groups.get_cloned(space) ?? continue
+        let leader = members[vismon.units.first(members, group)].key
+        if !(vismon.file.load("/proc/${leader.pid}/net/dev", mut buf) is .Read) {
+            // It has just exited, and another one will be first at the next reading.
+            if move old.remove(space) is .Some(c) { f.containers.insert(space, move c) }
+            continue
+        }
+        // One with nothing but loopback is a sandbox, such as a browser's.
+        let links = vismon.procfs.links(buf)
+        links.retain { l => l.name != "lo" }
+        if links.is_empty() { continue }
+        let known = move old.remove(space)
+        let baseline = known.is_none() && before.is_none()
+        let c = if move known is .Some(k) { move k } else { Container { flow: Flow.new(before) } }
+        let grown = Tally {}
+        let counts: Map<str, vismon.procfs.LinkCount> = Map.new()
+        for l in links {
+            let from = c.last.get_cloned(l.name) ?? (if baseline { l.count } else { vismon.procfs.LinkCount { down: 0, up: 0, faults: 0 } })
+            // An interface that was made again counts from zero.
+            let again = l.count.down < from.down || l.count.up < from.up
+            grown.down += if again { l.count.down } else { l.count.down - from.down }
+            grown.up += if again { l.count.up } else { l.count.up - from.up }
+            counts.insert(l.name.clone(), l.count)
+        }
+        c.last = move counts
+        c.flow.total = c.flow.total.plus(grown)
+        c.flow.push(now)
+        f.contained = f.contained.plus(grown)
+        f.container_leaders.insert(leader, space)
+        f.containers.insert(space, move c)
+    }
+}
+
+/// Ends the reading in every account, and gathers what its connections say.
+priv fn Flows.count(mut f: Flows, now: u64) {
+    f.processes.for_each_mut { _, mut x => x.begin(now) }
+    f.units.for_each_mut { _, mut x => x.begin(now) }
+    for cookie in f.connections.keys() {
+        let t = f.connections.get_view(cookie) ?? continue
+        if t.missed { continue }
+        let q = t.quality()
+        match t.owner {
+            .Process { key } => { let _ = f.processes.modify(key) { mut x => x.note(q) } }
+            .Unit { path } => { let _ = f.units.modify(path) { mut x => x.note(q) } }
+            .Nobody => ()
+        }
+    }
+}
+
+priv fn Flow.begin(mut x: Flow, now: u64) {
+    x.push(now)
+    x.connections = 0
+    x.delay = 0.0
+    x.weight = 0.0
+}
+
+/// Counts a connection.
+priv fn Flow.note(mut x: Flow, q: Quality) {
+    x.connections += 1
+    x.delay += q.delay
+    x.weight += q.weight
+}
+
+/// Nothing for a local connection.
+priv fn Followed.quality(t: Followed) -> Quality {
+    if t.local { return Quality {} }
+    let q = t.flow.quality()
+    // One that has carried nothing lately still says something.
+    if trip(t.socket.round_trip) is .Some(ms) {
+        q.weight = if t.flow.recent.change() is .Some(c) { (c.to.down - c.from.down + c.to.up - c.from.up + 1).to_f64() } else { 1.0 }
+        q.delay = ms * q.weight
+    }
+    q
+}
+
+priv fn Flow.use(x: Flow) -> Use {
+    let u = Use { total_down: x.total.down, total_up: x.total.up, connections: .Some(x.connections), quality: x.quality() }
+    if x.recent.change() is .Some(c) {
+        u.down = .Some(vismon.recent.per_second(c.to.down - c.from.down, c.ns))
+        u.up = .Some(vismon.recent.per_second(c.to.up - c.from.up, c.ns))
+        u.local = .Some(vismon.recent.per_second(c.to.local - c.from.local, c.ns))
+    }
+    if x.recent.latest() is .Some(c) {
+        u.down_now = .Some(vismon.recent.per_second(c.to.down - c.from.down, c.ns))
+        u.up_now = .Some(vismon.recent.per_second(c.to.up - c.from.up, c.ns))
+    }
+    u
+}
+
+priv fn Flow.quality(x: Flow) -> Quality {
+    let q = Quality { delay: x.delay, weight: x.weight }
+    if x.minute.change() is .Some(c) { q.sent = c.to.sent - c.from.sent; q.resent = c.to.resent - c.from.resent }
+    q
+}
+
+/// What a process has carried, or the unit or container it stands for. Nothing when none is known.
+fn Flows.used(f: Flows, key: vismon.collector.Key) -> Option<Use> {
+    if f.container_leaders.get_cloned(key) is .Some(space) && f.containers.get_view(space) is .Some(c) {
+        return .Some(Use { local: .None, connections: .None, partial: true, ..c.flow.use() })
+    }
+    if f.unit_leaders.get_view(key) is .Some(path) && f.units.get_view(path) is .Some(x) { return .Some(Use { partial: true, ..x.use() }) }
+    if !f.readable.contains(key) { return .None }
+    if f.processes.get_view(key) is .Some(x) { .Some(x.use()) } else { .None }
+}
+
+/// All connections that leave the machine, whoever owns them.
+fn Flows.quality(f: Flows) -> Quality {
+    let out = Quality {}
+    for cookie in f.connections.keys() {
+        let t = f.connections.get_view(cookie) ?? continue
+        if !t.missed { out = out.add(t.quality()) }
+    }
+    out
+}
+
+/// Every connection that has an owner.
+fn Flows.connections(f: Flows) -> Vec<Connection> {
+    let leaders: Map<str, vismon.collector.Key> = Map.new()
+    for (key, path) in f.unit_leaders.entries() { leaders.insert(path.clone(), key) }
+    let out: Vec<Connection> = []
+    for id in f.connections.keys() {
+        let t = f.connections.get_view(id) ?? continue
+        if t.missed { continue }
+        let owner = match t.owner {
+            .Process { key } => key
+            .Unit { path } => leaders.get_cloned(path) ?? continue
+            .Nobody => continue
+        }
+        let s = t.socket
+        let u = t.flow.use()
+        out.push(Connection {
+            id, owner, remote: "${s.remote.text()}:${s.port}", local: t.local, down: u.down, up: u.up
+            latency: trip(s.round_trip), best_latency: trip(s.best_round_trip), resent: t.flow.quality().resends(), holdup: t.holdup
+        })
+    }
+    move out
+}
+
+/// Milliseconds, or nothing before the first answer. The kernel's best then is the largest number.
+priv fn trip(microseconds: u32) -> Option<f64> { if microseconds == 0 || microseconds == std.u32.MAX { .None } else { .Some(microseconds.to_f64() / 1000.0) } }

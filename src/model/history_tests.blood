@@ -153,3 +153,25 @@ test "a minute waits for the reading that completes it" {
     assert s[0].rates.write == .Some(992) && s[0].peak_rates.write == .Some(1600)
     assert s[1].rates.write.is_none()
 }
+
+test "a minute waits for disk and network readings alike" {
+    let h = History.new()
+    h.see(wrote(0, .None, 0), .None)
+    let both = wrote(30, .Some(0), 160)
+    both.network.since = .Some(0)
+    both.processes[0].network = .Some(vismon.network.Use { down_now: .Some(320), up_now: .Some(0) })
+    h.see(both, .None)
+    // Only the disk's.
+    h.see(wrote(62, .Some(30), 160), .None)
+    assert h.steps(PARENT, false, .SixHours).len() == 1
+    let last = wrote(70, .Some(62), 160)
+    last.network.since = .Some(30 * SECOND)
+    last.processes[0].network = .Some(vismon.network.Use { down_now: .Some(1600), up_now: .Some(0) })
+    h.see(last, .None)
+    h.see(wrote(72, .None, 0), .None)
+    let s = h.steps(PARENT, false, .SixHours)
+    assert s.len() == 2 && s[0].to == 70 * SECOND
+    // 30 s at 320 and 40 s at 1600, rounded up to 16 bytes.
+    assert s[0].rates.down == .Some(1056) && s[0].peak_rates.down == .Some(1600) && s[0].rates.write == .Some(160)
+    assert [x.rates.down ?? 7 for x in h.steps(PARENT, false, .TenMinutes)] == [320, 1600, 1600, 7]
+}

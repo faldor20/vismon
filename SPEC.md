@@ -133,9 +133,9 @@ One line per physical interface that is up: name, down and up rate, a graph of t
 
 | Segment | Meaning |
 |---|---|
-| Apps | TCP connections that leave the machine |
+| Apps | TCP connections that leave the machine and could be charged to a process or unit, system services included |
 | Containers | traffic of other network namespaces, at most what the first segment leaves. An estimate, `~`, because it includes traffic between containers |
-| Untraced | the rest: UDP, including HTTP/3 in browsers, packet headers, and connections too short to be seen |
+| Untraced | the rest: UDP, including HTTP/3 in browsers, packet headers, connections too short to be seen or whose owner wasn't found within 10 s, and what a container carried between its last reading and its exit |
 
 A last line has the machine's latency and resent share, over connections that leave it.
 
@@ -312,11 +312,11 @@ A process whose parent isn't the one that reaps it (reparented to PID 1 or a sub
 
 Closing connections would lose their last bytes, so also join the `SKNLGRP_INET_TCP_DESTROY` and `SKNLGRP_INET6_TCP_DESTROY` groups, and drain them without blocking on each tick. An event has the cookie and final counters but no inode or cgroup, so it can only finish a connection that is already known. If the socket's buffer overflows, carry on. Connections that open and close between two lists stay untraced: in 90 s they were 90% of all connections and 3% of the bytes.
 
-**Owner.** The descriptor scan already records socket inodes. Rescan sooner when a list has an inode without an owner, but only processes in that socket's cgroup (`INET_DIAG_CGROUP_ID`, the inode of the cgroup's directory) whose descriptor count has changed, once per tick, and don't look for the same inode again until the next full rescan. If several processes hold a socket, it belongs to the oldest. An owner keeps its connection for as long as it holds it. A connection no readable process holds falls to the unit rule.
+**Owner.** The descriptor scan already records socket inodes. Rescan sooner when a list has an inode without an owner, but only processes in that socket's cgroup (`INET_DIAG_CGROUP_ID`, the inode of the cgroup's directory) whose descriptor count has changed, once per tick. If that doesn't find it, look once more in all of that cgroup's processes, as one that closes a descriptor and opens another keeps its count. Then don't look for the same inode again until the next full rescan. A connection's bytes wait up to 10 s for its owner, and are Untraced after that. If several processes hold a socket, it belongs to the oldest. An owner keeps its connection for as long as it holds it, and after closing it, because the kernel then gives inode 0 while the rest is still being sent. A connection no readable process holds falls to the unit rule.
 
 **Local.** A connection is local if its remote address is one of this machine's, or is reached through loopback or a bridge with no physical interface in it. Use `/proc/net/fib_trie`, `if_inet6`, `route` and `ipv6_route`, reread every 10 s. Mind IPv4 addresses mapped into IPv6. A connection through a VPN tunnel is not local.
 
-**Containers.** `/proc/PID/net/dev` is readable for every process and shows that process's network namespace. The file's inode number identifies the namespace, though `/proc/PID/ns/net` refuses. For each namespace but vismon's own, charge the sum of its interfaces except `lo` to its first process, as in the unit rule. Ignore namespaces with only `lo`, which are browsers' sandboxes. The container's Down is what it received. Look at the inode when a process is new and at each full rescan, because it seldom changes. On the reference machine 178 of the 182 MB downloaded in one minute were a container's.
+**Containers.** `/proc/PID/net/dev` is readable for every process and shows that process's network namespace. The file's inode number identifies the namespace, though `/proc/PID/ns/net` refuses. For each namespace but vismon's own, charge the sum of its interfaces except `lo` to its first process, as in the unit rule. Ignore namespaces with only `lo`, which are browsers' sandboxes. The container's Down is what it received. Look at the inode when a process is new, once more at the next rescan because a container's first process starts outside its namespace, and at each full rescan. Looking takes 3 to 4 µs per process, so not on every tick. On the reference machine 178 of the 182 MB downloaded in one minute were a container's.
 
 ### Not measured
 
@@ -410,7 +410,9 @@ The main namespaces:
 - **`collector`**: no UI dependency. Reads through Blood's `std.sys.Fs` service, so tests run on an in-memory `/proc`. `procfs` holds the pure parsers. Public surface: `Collector.tick(focus, budget) -> Snapshot`, where `Focus` names the selected and visible processes.
 - **`disk`**: drives, `/proc/PID/io` and cgroup `io.stat`, with the debts of exited children. Called by `collector`.
 - **`units`**: the unit rule, shared by `disk` and `network`. Pure, apart from finding the cgroups that keep an account.
-- **`network`**: turns lists of connections and namespaces into traffic per process. Called by `collector`. Asking the kernel is a service, as in `display`, so tests supply their own connections; the two share the netlink code.
+- **`network`**: turns lists of connections and namespaces into traffic per process. Called by `collector`. `network.blood` measures the interfaces and `network_use.blood` finds whose traffic it is.
+- **`sockets`**: asks the kernel for TCP connections, and hears which ones closed. A service, so tests supply their own. `netlink` is what it shares with `display`.
+- **`address`**: IP addresses, and which of them are on this machine. Pure, apart from reading the routes.
 - **`display`**: asks the kernel which sockets belong to the display server's clients. A service, so tests supply their own list.
 - **`tree`**: groups a `Snapshot` into a `Forest` with totals, and turns that into rows by rollup, filter and sort. Pure.
 - **`history`**: records each snapshot's forest, and returns the steps of a graph. Pure.
@@ -482,7 +484,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 
 5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
 6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane. Done.
-7. **Network.** Connections, owners, containers, the Network table, bars and pane.
+7. **Network.** Connections, owners, containers, the Network table, bars and pane. Done.
 8. **Connections.** The list in the pane.
 
 ## Acceptance checks

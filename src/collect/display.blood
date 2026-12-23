@@ -8,85 +8,40 @@ pub service Display default Display.Kernel {
     fn clients() -> Set<u64>
 }
 
-pub shareable extern service Netlink {
-    fn socket(domain: i32, ty: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
-    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
-    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
-    fn close(fd: i32) -> i32 = "close";
-}
-
-pub layer Display.Kernel: Display needs { Netlink } {
+pub layer Display.Kernel: Display needs { vismon.netlink.Netlink } {
     fn clients() -> Set<u64> { try { ask()? } catch { std.os.Errno { .. } => Set.new() } }
 }
 
-const AF_NETLINK: i32 = 16
-const NETLINK_SOCK_DIAG: i32 = 4
-const DONE: u16 = 3
-const ERROR: u16 = 2
-const SOCK_DIAG_BY_FAMILY: u16 = 20
-/// `NLM_F_REQUEST | NLM_F_DUMP`
-const DUMP: u16 = 0x301
 const AF_UNIX: u32 = 1
 /// `UDIAG_SHOW_NAME | UDIAG_SHOW_PEER`, and the attributes they add.
 const SHOW: u32 = 1 | 4
 const NAME: u16 = 0
 const PEER: u16 = 2
+/// Where a Unix socket's attributes start.
+const FIXED: u64 = 16
 
-const HEADER: u64 = 16
-/// The kernel never puts more than this in one datagram of a dump.
-const DATAGRAM: u64 = 32 * 1024
-
-priv fn ask() -> Set<u64> needs { Netlink } fails { std.os.Errno } {
-    let fd = Netlink.socket(AF_NETLINK, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, NETLINK_SOCK_DIAG)?
-    defer Netlink.close(fd)
-    let request = std.bytes.Bytes.new()
-    request.push_u32_le(40)
-    request.push_u16_le(SOCK_DIAG_BY_FAMILY)
-    request.push_u16_le(DUMP)
-    // Sequence, port, family, every state, any inode, what to show, and no cookie.
-    for word in [0u32, 0, AF_UNIX, 0xFFFF_FFFF, 0, SHOW, 0, 0] { request.push_u32_le(word) }
-    let _ = Netlink.send(fd, request, 0)?
-
+priv fn ask() -> Set<u64> needs { vismon.netlink.Netlink } fails { std.os.Errno } {
+    let question = std.bytes.Bytes.new()
+    // Family, every state, any inode, what to show, and no cookie.
+    for word in [AF_UNIX, 0xFFFF_FFFF, 0, SHOW, 0, 0] { question.push_u32_le(word) }
     let out: Set<u64> = Set.new()
-    let buf = std.bytes.Bytes.new()
-    buf.resize(DATAGRAM, 0)
-    loop {
-        let n = Netlink.recv(fd, mut buf, 0)?.to_u64()
-        if n == 0 || !collect(buf.view_range(0, n), mut out) { return move out }
-    }
+    vismon.netlink.list(question) { socket => note(socket, mut out) }?
+    move out
 }
 
 /// Adds the clients in one datagram of the reply. Returns whether more are to come.
-priv fn collect(datagram: [u8], mut out: Set<u64>) -> bool {
-    let at: u64 = 0
-    while at + HEADER <= datagram.len() {
-        let len = std.bytes.load_u32_le(datagram, at).to_u64()
-        let kind = std.bytes.load_u16_le(datagram, at + 4)
-        if kind == DONE || kind == ERROR || len < HEADER || at + len > datagram.len() { return false }
-        if client(datagram[at + HEADER..at + len]) is .Some(inode) { out.insert(inode) }
-        at += aligned(len)
-    }
-    true
-}
+priv fn collect(datagram: [u8], mut out: Set<u64>) -> bool { vismon.netlink.sockets(datagram) { socket => note(socket, mut out) } }
 
-/// The peer's inode, if this socket is a display server's end of a connection.
-priv fn client(socket: [u8]) -> Option<u64> {
+/// Adds the peer's inode, if this socket is a display server's end of a connection.
+priv fn note(socket: [u8], mut out: Set<u64>) {
     let peer: Option<u64> = .None
     let named = false
-    let at = HEADER
-    while at + 4 <= socket.len() {
-        let len = std.bytes.load_u16_le(socket, at).to_u64()
-        let kind = std.bytes.load_u16_le(socket, at + 2)
-        if len < 4 || at + len > socket.len() { break }
-        let body = socket[at + 4..at + len]
+    vismon.netlink.attributes(socket, FIXED) { kind, body =>
         if kind == NAME { named = is_display(body) }
         if kind == PEER && body.len() >= 4 { peer = .Some(std.bytes.load_u32_le(body, 0).to_u64()) }
-        at += aligned(len)
     }
-    if named { peer } else { .None }
+    if named && peer is .Some(inode) { let _ = out.insert(inode) }
 }
-
-priv fn aligned(len: u64) -> u64 { (len + 3) / 4 * 4 }
 
 /// Whether a socket's name is `wayland-N` or `.X11-unix/XN`, in any directory. X11 also listens on
 /// an abstract name, which starts with a NUL.

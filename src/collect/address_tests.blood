@@ -1,0 +1,57 @@
+namespace vismon.address
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn v4(text: str) -> Address { dotted(text) }
+
+/// An IPv6 address from its first and last words.
+priv fn v6(first: u64, last: u64) -> Address { Address { hi: first << 48, lo: last } }
+
+test "addresses are written as usual" {
+    assert v4("192.168.1.20").text() == "192.168.1.20"
+    assert v6(0xFE80, 1).text() == "[fe80::1]"
+    assert Address { lo: 1 }.text() == "[::1]"
+    assert Address {}.text() == "[::]"
+    assert Address { hi: 0x2001_0DB8_0000_0001, lo: 0x0001_0000_0000_0002 }.text() == "[2001:db8:0:1:1::2]"
+    assert Address { hi: 0x2001_0DB8_0001_0001, lo: 0x0001_0001_0001_0002 }.text() == "[2001:db8:1:1:1:1:1:2]"
+}
+
+/// A machine with Wi-Fi, a VPN, a bridge for containers and one that Ethernet is in.
+priv fn machine() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/net/fib_trie", "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 192.168.1.20\n        /32 host LOCAL\n     |-- 192.168.1.255\n        /32 link BROADCAST\n")?
+    put("/proc/net/if_inet6", "20010db8000000000000000000000020 02 40 00 80    wlan0\n")?
+    put("/proc/net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nwlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\nwlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\ndocker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\nbr0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\ntun0\t0000600A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")?
+    let zero = "00000000000000000000000000000000"
+    put("/proc/net/ipv6_route", "fd000000000000000000000000000000 40 $zero 00 $zero 00000100 00000001 00000000 00000001 docker0\nfe800000000000000000000000000000 40 $zero 00 $zero 00000100 00000001 00000000 00000001 docker0\n$zero 00 $zero 00 $zero ffffffff 00000001 00000000 00200200 lo\n$zero 00 $zero 00 $zero 00000400 00000001 00000000 00000003 wlan0\n")?
+    std.sys.Fs.make_dir_all("/sys/class/net/docker0/bridge")?
+    std.sys.Fs.make_dir_all("/sys/class/net/docker0/brif/veth1")?
+    std.sys.Fs.make_dir_all("/sys/class/net/br0/bridge")?
+    std.sys.Fs.make_dir_all("/sys/class/net/br0/brif/eth0")?
+    for name in ["eth0", "wlan0"] { std.sys.Fs.make_dir_all("/sys/class/net/$name/device")? }
+}
+
+test "what stays on the machine is told from what leaves it" {
+    provide { std.sys.MemFs } {
+        machine()?
+        let p = Places.new()
+        let buf = std.bytes.Bytes.new()
+        p.read(mut buf)
+        for own in ["127.0.0.53", "192.168.1.20", "172.17.0.2"] { assert p.holds(v4(own)) }
+        for away in ["192.168.1.255", "192.168.1.7", "1.1.1.1", "10.1.2.3", "10.96.0.1"] { assert !p.holds(v4(away)) }
+        assert p.holds(Address { lo: 1 }) && p.holds(v6(0xFD00, 5)) && p.holds(Address { hi: 0x2001_0DB8_0000_0000, lo: 0x20 })
+        // The first is on some link, and nothing says which. The other falls to the default route.
+        assert !p.holds(v6(0xFE80, 5)) && !p.holds(v6(0x2606, 5))
+    }
+}
+
+test "without routes only loopback stays on the machine" {
+    provide { std.sys.MemFs } {
+        let p = Places.new()
+        let buf = std.bytes.Bytes.new()
+        p.read(mut buf)
+        assert p.holds(v4("127.0.0.1")) && p.holds(Address { lo: 1 }) && !p.holds(v4("192.168.1.20"))
+    }
+}

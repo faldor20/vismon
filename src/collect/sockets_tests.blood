@@ -1,0 +1,48 @@
+namespace vismon.sockets
+
+/// A connection as the kernel describes it. `remote` has the address's words in network order.
+priv fn message(family: u8, remote: [u32], info: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.resize(FIXED, 0)
+    out.set(0, family)
+    out.set(6, 1)
+    out.set(7, 187)
+    for n in 0..remote.len() { for b in 0..4u64 { out.set(24 + 4 * n + b, ((remote[n] >> (24 - 8 * b).to_u32()) & 0xFF).to_u8()) } }
+    out.set(44, 9)
+    out.set(56, 3)
+    out.set(68, 77)
+    // An attribute that isn't asked for, whose length has to be rounded up.
+    out.push_u16_le(5)
+    out.push_u16_le(8)
+    out.push_u32_le(1)
+    if info {
+        out.push_u16_le((4 + INFO).to_u16())
+        out.push_u16_le(TCP_INFO)
+        let from = out.len()
+        out.resize(from + INFO, 0)
+        for x in [(68u64, 21u8), (128, 1), (148, 20), (168, 5), (176, 6), (184, 7), (200, 2), (208, 4)] { out.set(from + x.0, x.1) }
+    }
+    out.push_u16_le(12)
+    out.push_u16_le(CGROUP)
+    out.push_u64_le(4000)
+    move out
+}
+
+test "a connection's counters are found among the kernel's other data" {
+    let expected = Socket {
+        cookie: 9, inode: 77, cgroup: 4000, remote: vismon.address.Address.v4(0x01020304), port: 443
+        received: 1, sent: 2, resent: 4, round_trip: 21, best_round_trip: 20, unread: 3, sending: 5, held_by_peer: 6, held_by_buffer: 7
+    }
+    assert parse(message(AF_INET, [0x01020304], true)) == .Some(expected)
+    // A socket that takes both kinds writes an IPv4 address as an IPv6 one.
+    assert parse(message(AF_INET6, [0, 0, 0xFFFF, 0x01020304], true)) == .Some(expected)
+    assert parse(message(AF_INET6, [0x20010DB8, 0, 0, 1], true)) is .Some(s) && s.remote.text() == "[2001:db8::1]"
+}
+
+test "a connection without counters, or cut short, is left out" {
+    assert parse(message(AF_INET, [1], false)).is_none()
+    let cut = message(AF_INET, [1], true)
+    cut.resize(FIXED - 1, 0)
+    assert parse(cut).is_none()
+    assert parse(b"").is_none()
+}

@@ -53,6 +53,7 @@ fn share_column(page: vismon.collector.Page) -> Share {
 /// What a row's cell says. Blank is unknown, and 0 none.
 fn cell(u: vismon.tree.Usage, by: vismon.tree.Column) -> str {
     match by {
+        .Name => ""
         .Cpu => if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
         .InRam => vismon.format.estimate(u.in_ram(), u.partial)
         .Ram => vismon.format.estimate(u.ram, u.partial)
@@ -65,8 +66,22 @@ fn cell(u: vismon.tree.Usage, by: vismon.tree.Column) -> str {
         .TotalRead => if u.disk is .Some(d) { vismon.format.about(vismon.format.amount(d.total_read), d.partial) } else { "" }
         .TotalWritten => if u.disk is .Some(d) { vismon.format.about(vismon.format.amount(d.total_written), d.partial) } else { "" }
         .Faults => if u.faults is .Some(x) { vismon.format.count(x) } else { "" }
-        _ => ""
+        .Network => if u.network is .Some(n) { traffic(n.rate(), n.partial) } else { "" }
+        .Down => if u.network is .Some(n) { traffic(n.down, n.partial) } else { "" }
+        .Up => if u.network is .Some(n) { traffic(n.up, n.partial) } else { "" }
+        .TotalDown => if u.network is .Some(n) { vismon.format.about(vismon.format.amount(n.total_down), n.partial) } else { "" }
+        .TotalUp => if u.network is .Some(n) { vismon.format.about(vismon.format.amount(n.total_up), n.partial) } else { "" }
+        .Local => if u.network is .Some(n) { traffic(n.local, n.partial) } else { "" }
+        .Connections => if u.network is .Some(n) && n.connections is .Some(c) { vismon.format.about("$c", n.partial) } else { "" }
+        .Latency => if u.network is .Some(n) { vismon.format.about(wait(n.quality.latency()), n.partial) } else { "" }
+        .Resent => if u.network is .Some(n) { vismon.format.about(resent(n.quality.resends()), n.partial) } else { "" }
     }
+}
+
+/// A percentage that is rarely more than a few tenths.
+priv fn resent(share: Option<f64>) -> str {
+    let x = share ?? return ""
+    if x == 0.0 { "0" } else if x < 0.05 { "<0.1%" } else { vismon.format.percent(x) }
 }
 
 priv fn traffic(x: Option<u64>, partial: bool) -> str { vismon.format.about(rate(x), partial) }
@@ -87,7 +102,11 @@ fn share(page: vismon.collector.Page, u: vismon.tree.Usage, snap: vismon.collect
             let scale = w / std.num.max((snap.disk.read() ?? 0) + (snap.disk.write() ?? 0), 1).to_f32()
             let _ = bars([((use.read ?? 0).to_f32() * scale, i.ram), ((use.write ?? 0).to_f32() * scale, i.gpu)], mut v)
         }
-        .Network => ()
+        .Network => {
+            let use = u.network ?? return ()
+            let scale = w / std.num.max((snap.network.down() ?? 0) + (snap.network.up() ?? 0), 1).to_f32()
+            let _ = bars([((use.down ?? 0).to_f32() * scale, i.ram), ((use.up ?? 0).to_f32() * scale, i.gpu)], mut v)
+        }
     }
 }
 
@@ -108,12 +127,12 @@ fn describe(page: vismon.collector.Page, row: vismon.tree.Row, snap: vismon.coll
     let of = match page {
         .Memory => "   ${vismon.format.percent(100.0 * u.in_ram().to_f64() / snap.system.total.to_f64())} of RAM"
         .Disk => share_of(if u.disk is .Some(d) { d.rate() } else { .None }, (snap.disk.read() ?? 0) + (snap.disk.write() ?? 0), "what the drives did")
-        .Network => ""
+        .Network => share_of(if u.network is .Some(n) { n.rate() } else { .None }, (snap.network.down() ?? 0) + (snap.network.up() ?? 0), "what the machine sent and received")
     }
     let note = match page {
         .Memory => if u.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
         .Disk => if u.disk is .Some(d) && d.partial { "   ~ part of this is a whole unit's, as its processes can't be read" } else if u.disk.is_none() { "   can't be read" } else { "" }
-        .Network => ""
+        .Network => if u.network is .Some(n) && n.partial { "   ~ part of this is a whole unit's or container's, as its own connections can't be read" } else if u.network.is_none() { "   its connections can't be read" } else { "" }
     }
     let origin = vismon.tree.origin(snap, row.process)
     let from = if origin.is_empty() { "" } else { "   from $origin" }
@@ -249,7 +268,7 @@ priv fn split(key: u64, name: str, about: str, whole: u64, parts: [Segment], w: 
                 v.row_ix(n, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     v.on_click(.Nothing)
                     swatch(parts[n].color, mut v)
-                    v.text("text", "${parts[n].name}  ${vismon.format.amount(parts[n].size)}", st.muted)
+                    v.text("text", "${parts[n].name}  ${vismon.format.about(vismon.format.amount(parts[n].size), parts[n].estimated)}", st.muted)
                 }
             }
         }
@@ -261,6 +280,8 @@ priv fn split(key: u64, name: str, about: str, whole: u64, parts: [Segment], w: 
 fn links(snap: vismon.collector.Snapshot, h: vismon.history.History, st: Styles, mut v: ui.View<Msg>) -> str {
     let i = st.ink
     let all = snap.network.links
+    let last = snap.network.minute
+    let quality = snap.network.quality
     let graphs = [Graph { name: l.name.clone(), steps: h.link(l.name) } for l in all]
     let hint = ""
     v.row("machine", ui.Box { gap: 2.0 * GAP }) { mut v =>
@@ -282,9 +303,43 @@ fn links(snap: vismon.collector.Snapshot, h: vismon.history.History, st: Styles,
                     }
                 }
             }
+            if last is .Some(m) {
+                let about = parties(m, quality, width, st, mut v)
+                if !about.is_empty() { hint = about }
+            } else { v.text("soon", "Whose traffic it was shows here in 10 seconds", st.muted) }
         }
         if v.hover_within(v.scope_id().child("graph")) { hint = peak("Traffic both ways", graphs) }
         v.col("graph", ui.Box { w: .Fixed(LOAD_W), gap: GAP }) { mut v => meters(graphs, h.now(), st, mut v) }
+    }
+    move hint
+}
+
+/// Whose the last minute's traffic was, and how well connections do. Returns an explanation of whichever
+/// part is under the pointer.
+priv fn parties(m: vismon.network.Minute, q: vismon.network.Quality, width: f32, st: Styles, mut v: ui.View<Msg>) -> str {
+    let i = st.ink
+    let hint = ""
+    let half = (width - 2.0 * GAP) / 2.0
+    v.row("minute", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        for n in 0..2 {
+            let p = if n == 0 { m.down } else { m.up }
+            let verb = if n == 0 { "received" } else { "sent" }
+            let parts = [
+                Segment { name: "Apps", about: "What programs $verb over TCP connections in the last minute, system services included.", size: p.apps, color: i.swap }
+                Segment { name: "Containers", about: "What containers $verb in the last minute. An estimate, as their traffic with each other is in it.", size: p.containers, color: i.kernel, estimated: true }
+                Segment { name: "Untraced", about: "Traffic of the last minute that can't be traced to a program: UDP, which includes HTTP/3 in browsers, packet headers, and connections too short to be seen.", size: p.untraced, color: i.other }
+            ]
+            let about = split(n, if n == 0 { "Down" } else { "Up" }, "Everything $verb in the last minute, as the interfaces count it.", p.all(), parts, half, st, mut v)
+            if !about.is_empty() { hint = move about }
+        }
+    }
+    if v.hover_within(v.scope_id().child("quality")) {
+        hint = "Of all connections that leave the machine. Latency is the round-trip time, averaged by how much each carries. Resent is how much of what they sent in the last minute had to be sent again."
+    }
+    v.row("quality", ui.Box { w: .Hug, gap: 18.0, align: .Center }) { mut v =>
+        v.on_click(.Nothing)
+        v.text("latency", "Latency  ${wait(q.latency())}", st.muted)
+        v.text("resent", "Resent  ${resent(q.resends())}", st.muted)
     }
     move hint
 }

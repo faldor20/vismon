@@ -41,6 +41,7 @@ pub struct Usage {
     pub faults: Option<f64> = .None
     /// Absent when no process in the sum lets it be read.
     pub disk: Option<vismon.disk.Use> = .None
+    pub network: Option<vismon.network.Use> = .None
 }
 
 pub fn Usage.in_ram(u: Usage) -> u64 { u.ram + (u.gpu ?? 0) + u.zswap }
@@ -254,7 +255,7 @@ pub fn holds_session(snap: vismon.collector.Snapshot, process: u64) -> bool {
 priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
-        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults, disk: p.disk }
+        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults, disk: p.disk, network: p.network }
         nodes.push(Node { own, total: own })
     }
     for i in 0..procs.len() {
@@ -276,6 +277,7 @@ priv fn add(a: Usage, b: Usage) -> Usage {
         partial: a.partial || b.partial
         faults: sum(a.faults, b.faults)
         disk: if a.disk is .Some(x) && b.disk is .Some(y) { .Some(x.add(y)) } else if a.disk.is_some() { a.disk } else { b.disk }
+        network: if a.network is .Some(x) && b.network is .Some(y) { .Some(x.add(y)) } else if a.network.is_some() { a.network } else { b.network }
     }
 }
 
@@ -303,7 +305,15 @@ priv fn Usage.value(u: Usage, by: Column) -> Option<f64> {
         .Write => known(u.disk) { d => d.write }
         .TotalRead => known(u.disk) { d => .Some(d.total_read) }
         .TotalWritten => known(u.disk) { d => .Some(d.total_written) }
-        _ => .None
+        .Network => known(u.network) { n => n.rate() }
+        .Down => known(u.network) { n => n.down }
+        .Up => known(u.network) { n => n.up }
+        .TotalDown => known(u.network) { n => .Some(n.total_down) }
+        .TotalUp => known(u.network) { n => .Some(n.total_up) }
+        .Local => known(u.network) { n => n.local }
+        .Connections => known(u.network) { n => n.connections }
+        .Latency => if u.network is .Some(n) { n.quality.latency() } else { .None }
+        .Resent => if u.network is .Some(n) { n.quality.resends() } else { .None }
     }
 }
 

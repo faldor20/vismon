@@ -1,0 +1,277 @@
+namespace vismon.network
+
+const APP: str = "/user.slice/a.scope"
+const SERVICE: str = "/system.slice/db.service"
+/// The numbers of the two cgroups.
+const APP_ID: u64 = 101
+const SERVICE_ID: u64 = 102
+/// Vismon's own network namespace.
+const HOME: u64 = 1
+
+/// A process and the sockets it holds, 0 for none. One without a list refuses to have its descriptors
+/// followed.
+@derive(Copy)
+priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, service: bool = false, holds: Option<[u64; 2]> = .Some([0, 0]), space: u64 = HOME }
+
+priv struct Bench { flows: Flows = Flows {}, now: u64 = 0, buf: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Gives files the inode that's written in `/ids` for them.
+priv layer Numbered: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let text = std.sys.Fs.read_text("/ids$path") ?? ""
+        std.sys.Stat { inode: std.num.parse_u64(text) ?? 0, ..std.sys.Fs.stat("/ids$path")? }
+    }
+    ..
+}
+
+/// The connections that have closed, one on each line: its cookie and what it received.
+priv layer Closing: vismon.sockets.Sockets needs { std.sys.Fs } {
+    fn list() -> Option<Vec<vismon.sockets.Socket>> { .None }
+    fn listen() -> Option<i32> { .Some(3) }
+    fn closed(_listener: i32) -> Vec<vismon.sockets.Socket> {
+        let out: Vec<vismon.sockets.Socket> = []
+        for line in (std.sys.Fs.read_text("/closed") ?? "").split("\n") {
+            let n = [std.num.parse_u64(x) ?? 0 for x in line.split(" ")]
+            if n.len() == 2 { out.push(vismon.sockets.Socket { cookie: n[0], received: n[1] }) }
+        }
+        let _ = (try std.sys.Fs.remove("/closed")).ok()
+        move out
+    }
+}
+
+priv fn key(pid: u32, start: u64) -> vismon.collector.Key { vismon.collector.Key { pid, start: if start == 0 { pid.to_u64() } else { start } } }
+
+priv fn socket(cookie: u64, received: u64) -> vismon.sockets.Socket {
+    vismon.sockets.Socket { cookie, inode: cookie, cgroup: APP_ID, remote: vismon.address.Address.v4(0x01010101), port: 443, received, sent: received / 10 }
+}
+
+/// A reading, `seconds` after the one before.
+priv fn Bench.tick(mut b: Bench, seconds: u64, procs: [Fake], sockets: [vismon.sockets.Socket]) needs { std.sys.Fs, vismon.sockets.Sockets } fails { std.sys.IoError } {
+    let _ = (try std.sys.Fs.remove_tree("/ids/proc")).ok()
+    put("/ids/proc/self/net/dev", "$HOME")?
+    put("/ids/sys/fs/cgroup$APP", "$APP_ID")?
+    put("/ids/sys/fs/cgroup$SERVICE", "$SERVICE_ID")?
+    let members: Vec<vismon.units.Member> = []
+    let held: Map<vismon.collector.Key, Vec<u64>> = Map.new()
+    for p in procs {
+        let k = key(p.pid, p.start)
+        put("/ids/proc/${p.pid}/net/dev", "${p.space}")?
+        members.push(vismon.units.Member { key: k, ppid: p.ppid, cgroup: if p.service { SERVICE } else { APP } })
+        if p.holds is .Some(inodes) { held.insert(k, inodes.to_vec()) }
+    }
+    b.now += seconds * SECOND
+    b.flows.finish()
+    b.flows.listed = .Some(sockets.to_vec())
+    b.flows.read(members, held, b.now, .Full, mut b.buf)
+}
+
+/// Bytes received in all and both ways locally a second, or -1 where it isn't known.
+priv fn Bench.down(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) { u.total_down.to_i64() } else { -1 } }
+priv fn Bench.count(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) && u.connections is .Some(n) { n.to_i64() } else { -1 } }
+
+test "a process is charged for what its connections carry while watched" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 9000)])?
+        // The first list says nothing about when any of it was.
+        assert b.down(10) == 0 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(u) && u.down.is_none()
+        // A connection seen later is counted from its start.
+        b.tick(2, [Fake { pid: 10, holds: .Some([5, 6]) }], [socket(5, 11_000), socket(6, 3000)])?
+        assert b.down(10) == 5000 && b.count(10) == 2
+        assert b.flows.used(key(10, 0)) is .Some(v) && v.down == .Some(2500) && v.up == .Some(250) && v.local == .Some(0) && !v.partial
+        b.tick(10, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 11_000)])?
+        assert b.down(10) == 5000 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(w) && w.down == .Some(0)
+    }
+}
+
+test "counters that go backwards charge nothing" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let p = Fake { pid: 10, holds: .Some([5, 0]) }
+        b.tick(0, [p], [socket(5, 100)])?
+        b.tick(2, [p], [socket(5, 50)])?
+        b.tick(2, [p], [socket(5, 80)])?
+        assert b.down(10) == 30
+    }
+}
+
+test "a reused PID starts from nothing" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 100)])?
+        b.tick(2, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 900)])?
+        b.tick(2, [Fake { pid: 10, start: 700, holds: .Some([6, 0]) }], [socket(6, 40)])?
+        assert b.flows.used(key(10, 0)).is_none() && b.flows.used(key(10, 700)) is .Some(u) && u.total_down == 40
+    }
+}
+
+test "a connection that several processes hold counts once, for the oldest, until that lets go" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let parent = Fake { pid: 10, holds: .Some([5, 0]) }
+        let child = Fake { pid: 11, ppid: 10, holds: .Some([5, 0]) }
+        b.tick(0, [child, parent], [socket(5, 0)])?
+        b.tick(2, [child, parent], [socket(5, 1000)])?
+        assert b.down(10) == 1000 && b.down(11) == 0 && b.count(10) == 1 && b.count(11) == 0
+        // An owner stays one, whoever else turns up.
+        b.tick(2, [Fake { pid: 10, holds: .Some([0, 0]) }, child], [socket(5, 1500)])?
+        b.tick(2, [parent, child], [socket(5, 1700)])?
+        assert b.down(10) == 1000 && b.down(11) == 700
+        // The kernel forgets the inode once nobody holds it, while it still sends.
+        b.tick(2, [Fake { pid: 11, ppid: 10 }], [vismon.sockets.Socket { inode: 0, ..socket(5, 1800) }])?
+        assert b.down(11) == 800
+    }
+}
+
+test "a connection that closes is charged for its last bytes, even if its process has exited" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let p = Fake { pid: 10, holds: .Some([5, 6]) }
+        b.flows.listener = .Some(3)
+        b.tick(0, [p], [socket(5, 0), socket(6, 0)])?
+        put("/closed", "5 700\n99 100000")?
+        b.tick(2, [p], [socket(6, 0)])?
+        assert b.down(10) == 700 && b.count(10) == 1 && b.flows.traced.down == 700
+        b.tick(2, [], [])?
+        put("/closed", "6 50")?
+        b.flows.finish()
+        assert b.flows.traced.down == 750 && b.flows.since.is_none()
+    }
+}
+
+test "a connection waits a while for its owner to be found" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10 }], [])?
+        b.tick(2, [Fake { pid: 10 }], [socket(5, 300), socket(6, 50)])?
+        assert b.down(10) == 0 && b.flows.traced.down == 0
+        b.tick(2, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 400), socket(6, 60)])?
+        assert b.down(10) == 400
+        // Too late: what it carried before is untraced for good.
+        b.tick(10, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 400), socket(6, 70)])?
+        b.tick(2, [Fake { pid: 10, holds: .Some([5, 6]) }], [socket(5, 400), socket(6, 90)])?
+        assert b.down(10) == 420
+    }
+}
+
+test "connections that stay on the machine count as local, and as nothing else" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let p = Fake { pid: 10, holds: .Some([5, 0]) }
+        let near = vismon.sockets.Socket { remote: vismon.address.Address.v4(0x7F000001), round_trip: 50, ..socket(5, 0) }
+        b.tick(0, [p], [near])?
+        b.tick(2, [p], [vismon.sockets.Socket { received: 1000, sent: 3000, resent: 10, ..near }])?
+        let u = b.flows.used(key(10, 0)) ?? Use {}
+        assert u.local == .Some(2000) && u.down == .Some(0) && u.total_down == 0 && u.connections == .Some(1)
+        assert u.quality.latency().is_none() && u.quality.resends().is_none() && b.flows.traced.down == 0
+    }
+}
+
+test "latency is weighted by traffic, and what was resent covers a minute" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let p = Fake { pid: 10, holds: .Some([5, 6]) }
+        let busy = vismon.sockets.Socket { sent: 0, round_trip: 10_000, ..socket(5, 0) }
+        let idle = vismon.sockets.Socket { sent: 0, round_trip: 90_000, ..socket(6, 0) }
+        b.tick(0, [p], [busy, idle])?
+        b.tick(2, [p], [vismon.sockets.Socket { received: 2, sent: 4, resent: 1, ..busy }, idle])?
+        assert b.flows.used(key(10, 0)) is .Some(u) && u.quality.latency() == .Some(20.0) && u.quality.resends() == .Some(25.0)
+        assert b.flows.quality().latency() == .Some(20.0)
+        b.tick(60, [p], [vismon.sockets.Socket { received: 2, sent: 4, resent: 1, ..busy }, idle])?
+        assert b.flows.used(key(10, 0)) is .Some(v) && v.quality.resends().is_none() && v.quality.latency() == .Some(50.0)
+    }
+}
+
+test "a unit in which no process can be read is charged to its first" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let main = Fake { pid: 20, service: true, holds: .None }
+        let worker = Fake { pid: 21, ppid: 20, service: true, holds: .None }
+        let s = vismon.sockets.Socket { cgroup: SERVICE_ID, ..socket(5, 0) }
+        b.tick(0, [worker, main], [s])?
+        b.tick(2, [worker, main], [vismon.sockets.Socket { received: 800, ..s }])?
+        assert b.down(20) == 800 && b.count(20) == 1 && b.flows.used(key(20, 0)) is .Some(u) && u.partial
+        assert b.down(21) == -1
+        // One that can be read, but doesn't hold it, shows that it isn't the whole unit's to charge.
+        b.tick(2, [worker, main, Fake { pid: 22, ppid: 20, service: true }], [vismon.sockets.Socket { received: 900, ..s }])?
+        assert b.down(20) == -1 && b.down(22) == 0
+    }
+}
+
+/// What a container's interfaces have carried, as the process `pid` sees it.
+priv fn inside(pid: u32, eth0: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let other = if eth0 == 0 { "" } else { " eth0: $eth0 1 0 0 0 0 0 0 ${eth0 / 10} 1 0 0 0 0 0 0\n" }
+    put("/proc/$pid/net/dev", "Inter-| Receive | Transmit\n face |bytes |bytes\n    lo: 777 1 0 0 0 0 0 0 777 1 0 0 0 0 0 0\n$other")?
+}
+
+test "a container is charged for what its interfaces carry, and to its first process" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let all = [Fake { pid: 31, ppid: 30, space: 7 }, Fake { pid: 30, space: 7 }, Fake { pid: 40, space: 8 }]
+        inside(30, 5000)?
+        inside(40, 0)?
+        b.tick(0, all, [])?
+        assert b.down(30) == 0
+        inside(30, 9000)?
+        b.tick(2, all, [])?
+        assert b.down(30) == 4000 && b.flows.used(key(30, 0)) is .Some(u) && u.partial && u.down == .Some(2000) && u.up == .Some(200) && u.local.is_none() && u.connections.is_none()
+        assert b.down(31) == -1 && b.flows.contained.down == 4000 && b.flows.traced.down == 0
+        // Loopback alone is a sandbox's, not a container's.
+        assert b.down(40) == 0
+        // Its interface was made again, so that counts from zero.
+        inside(30, 600)?
+        b.tick(2, all, [])?
+        assert b.down(30) == 4600
+        // One that started since the last reading is new altogether.
+        inside(50, 70)?
+        b.tick(2, [Fake { pid: 30, space: 7 }, Fake { pid: 50, space: 9 }], [])?
+        assert b.down(50) == 70 && b.down(30) == 4600
+    }
+}
+
+test "a container keeps its account while its first process can't be read" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        inside(30, 5000)?
+        b.tick(0, [Fake { pid: 30, space: 7 }], [])?
+        std.sys.Fs.remove("/proc/30/net/dev")?
+        b.tick(2, [Fake { pid: 30, space: 7 }], [])?
+        inside(31, 5100)?
+        b.tick(2, [Fake { pid: 31, space: 7 }], [])?
+        assert b.down(31) == 100
+    }
+}
+
+test "nothing is known of any process when the kernel won't list connections" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10 }, Fake { pid: 20, service: true, holds: .None }], [])?
+        assert b.down(10) == 0 && b.down(20) == 0
+        b.flows.listed = .None
+        b.flows.read([vismon.units.Member { key: key(10, 0), ppid: 1, cgroup: APP }], Map.new(), b.now + SECOND, .New, mut b.buf)
+        assert b.down(10) == -1 && b.down(20) == -1
+    }
+}
+
+test "the bars add up to what the interfaces carried" {
+    let p = purpose(1000, 300, 200)
+    assert p.apps == 300 && p.containers == 200 && p.untraced == 500 && p.all() == 1000
+    let over = purpose(1000, 700, 600)
+    assert over.apps == 700 && over.containers == 300 && over.untraced == 0
+    assert purpose(1000, 1500, 600).all() == 1000
+}
+
+test "what holds a connection back is told from how it spent its time" {
+    let a = vismon.sockets.Socket { sending: 1_000_000 }
+    let ns = 2 * SECOND
+    assert holdup(a, a, ns) is .Nothing
+    assert holdup(vismon.sockets.Socket { unread: 5, ..a }, vismon.sockets.Socket { unread: 9, ..a }, ns) is .Program
+    // Once is only on its way through.
+    assert holdup(a, vismon.sockets.Socket { unread: 9, ..a }, ns) is .Nothing
+    let b = vismon.sockets.Socket { sending: 2_500_000, ..a }
+    assert holdup(a, b, ns) is .Network
+    assert holdup(a, vismon.sockets.Socket { held_by_peer: 800_000, ..b }, ns) is .Peer
+    assert holdup(a, vismon.sockets.Socket { held_by_buffer: 800_000, ..b }, ns) is .Buffer
+    assert holdup(a, vismon.sockets.Socket { held_by_peer: 700_000, held_by_buffer: 700_000, ..b }, ns) is .Network
+    assert holdup(a, vismon.sockets.Socket { sending: 1_900_000, ..a }, ns) is .Nothing
+}

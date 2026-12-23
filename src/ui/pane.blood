@@ -43,7 +43,10 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
             Flow { name: "Read", color: st.ink.ram, now: [x.rates.read for x in steps], peak: [x.peak_rates.read for x in steps] }
             Flow { name: "Write", color: st.ink.gpu, now: [x.rates.write for x in steps], peak: [x.peak_rates.write for x in steps] }
         ], steps, s, st, mut v)
-        .Network => ()
+        .Network => rate_graphs([
+            Flow { name: "Down", color: st.ink.ram, now: [x.rates.down for x in steps], peak: [x.peak_rates.down for x in steps] }
+            Flow { name: "Up", color: st.ink.gpu, now: [x.rates.up for x in steps], peak: [x.peak_rates.up for x in steps] }
+        ], steps, s, st, mut v)
     }
     v.col("about", ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("facts", facts(d, s.page, uptime), .Fill, .Fixed(18.0), st.muted)
@@ -231,6 +234,8 @@ priv fn facts(d: Selected, page: vismon.collector.Page, uptime: u64) -> str {
     let p = d.process
     let out: Vec<str> = []
     if page is .Disk { disk_facts(d, mut out) }
+    if page is .Network && p.network is .Some(use) && use.partial { out.push("these are its whole unit's or container's figures") }
+    if page is .Network && p.network.is_none() { out.push("its connections can't be read") }
     out.push("started ${vismon.format.duration(d.key.age(uptime))} ago")
     if !d.origin.is_empty() { out.push("from ${d.origin}") }
     if !d.parent.is_empty() { out.push("parent ${d.parent}") }

@@ -128,3 +128,13 @@ test "a page isn't sorted by a column it doesn't have" {
     let set = vismon.settings.Settings { page: .Disk, disk: vismon.settings.Layout { sort: .Ram } }
     assert State.restore(set, false).choice.sort is .Disk
 }
+
+test "blank is unknown, 0 is none, and ~ marks a whole unit's figures" {
+    let unknown = vismon.tree.Usage {}
+    for page in PAGES { for c in columns(page) { if !(page is .Memory) { assert cell(unknown, c.by) == "" } } }
+    let idle = vismon.network.Use { down: .Some(0), up: .Some(0), local: .Some(0), connections: .Some(0) }
+    let own = vismon.tree.Usage { network: .Some(idle) }
+    assert [cell(own, c.by) for c in columns(.Network)] == ["0", "0", "0", "0", "0", "0", "0", "", ""]
+    let container = vismon.tree.Usage { network: .Some(vismon.network.Use { down: .Some(2048), up: .Some(0), total_down: 5000, partial: true }) }
+    assert [cell(container, c.by) for c in columns(.Network)] == ["~2 K/s", "~2 K/s", "0", "~4 K", "0", "", "", "", ""]
+}
