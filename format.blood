@@ -8,8 +8,8 @@ const GIB: u64 = 1024 * 1024
 pub fn size(kib: u64) -> str {
     if kib == 0 { return "0" }
     if kib < MIB { return "<1 M" }
-    // 1023.5 MiB would otherwise round to "1024 M".
-    if kib < GIB - MIB / 2 { return "${(kib + MIB / 2) / MIB} M" }
+    // From 1000 M up it's written in G, because four digits don't fit the pane's legend.
+    if kib < 1000 * MIB - MIB / 2 { return "${(kib + MIB / 2) / MIB} M" }
     "${gib(kib)} G"
 }
 

@@ -136,6 +136,8 @@ test "sizes and percentages read well at the unit boundaries" {
     assert memscope.format.size(0) == "0"
     assert memscope.format.size(500) == "<1 M"
     assert memscope.format.size(120 * 1024) == "120 M"
+    assert memscope.format.size(999 * 1024) == "999 M"
+    assert memscope.format.size(1000 * 1024 - 100) == "1.0 G"
     assert memscope.format.size(1024 * 1024 - 100) == "1.0 G"
     assert memscope.format.size(7_025_459) == "6.7 G"
     assert memscope.format.estimate(120 * 1024, true) == "~120 M"
