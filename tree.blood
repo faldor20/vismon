@@ -3,11 +3,17 @@
 /// and filtered. Pure, apart from the `Order` it keeps between snapshots.
 namespace memscope.tree
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub enum Column { Name, Cpu, InRam, Ram, Gpu, Zswap, Swap }
+
+/// `App` gives every app its own top-level row. `Parent` is the plain process tree, and `None` a
+/// flat list.
+@derive(Copy, Eq, std.Json)
+pub enum Group { App, Parent, None }
 
 /// What the user has chosen to see.
 pub struct Choice {
+    pub group: Group = .App
     pub rollup: bool = true
     pub sort: Column = .InRam
     pub descending: bool = true
@@ -68,7 +74,7 @@ priv struct Node {
 
 /// The rows to show. `hold` keeps siblings in the order they already have; new ones go last.
 pub fn rows(snap: memscope.collector.Snapshot, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
-    let nodes = link(snap.processes, parents(snap))
+    let nodes = arranged(snap, choice.group)
     let roots: Vec<u64> = [i for i in 0..nodes.len() if nodes[i].parent.is_none()]
     let needle = std.text.lower(choice.filter.trim())
     let found = walk(nodes, roots)
@@ -148,14 +154,25 @@ pub fn origin(snap: memscope.collector.Snapshot, process: u64) -> str {
     move out
 }
 
-priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>) -> Vec<Node> {
+/// The process and everything below it that shares its row, parents before children.
+pub fn members(snap: memscope.collector.Snapshot, process: u64, group: Group) -> Vec<u64> {
+    walk(arranged(snap, group), [process])
+}
+
+/// Every process, linked to the one its row is under.
+priv fn arranged(snap: memscope.collector.Snapshot, group: Group) -> Vec<Node> {
+    let up = if group is .None { [Option<u64>.None for _ in snap.processes] } else { parents(snap) }
+    link(snap.processes, up, group is .App)
+}
+
+priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
         let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial }
         nodes.push(Node { own, total: own })
     }
     for i in 0..procs.len() {
-        if parents[i] is .Some(up) && !stands_alone(procs[i], procs[up]) {
+        if parents[i] is .Some(up) && !(split_apps && stands_alone(procs[i], procs[up])) {
             nodes[i].parent = .Some(up)
             nodes[up].children.push(i)
         }

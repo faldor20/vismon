@@ -77,6 +77,10 @@ test "an app leaves whatever started it, unless that is the same program" {
     assert origin(s, 3) == "term › fish"
     assert origin(s, 6) == "web › app"
     for i in [0u64, 1, 2, 4, 5] { assert origin(s, i) == "" }
+    assert members(s, 0, .App) == [0, 1, 2] && members(s, 1, .App) == [1, 2]
+    assert members(s, 0, .Parent).len() == 7 && members(s, 0, .None) == [0]
+    assert see(s, Choice { group: .Parent }) == "10=1050 "
+    assert see(s, Choice { group: .None, expanded: open_all(s) }) == "20=500 10=100 11=100 12=100 21=100 22=100 30=50 "
 }
 
 test "a reused PID doesn't adopt an older process" {

@@ -1,0 +1,29 @@
+namespace memscope.signal
+
+/// A real process that ignores nothing, already past its exec.
+priv fn sleeper() -> memscope.collector.Key needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.Overflow, std.Malformed } {
+    let out = std.sys.Process.run(std.sys.shell_command("sleep 60 >/dev/null 2>&1 & echo $$!"))?
+    let pid = std.num.parse_u64(out.stdout.trim())?.to_u32()
+    memscope.collector.Key { pid, start: started(pid) ?? 0 }
+}
+
+priv fn started(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") ?? return .None
+    // A zombie has ended, whether or not anything has collected it yet.
+    if std.text.contains(text, ") Z ") { return .None }
+    .Some((memscope.procfs.stat(std.bytes.of_str(text)) ?? return .None).start)
+}
+
+test "a signal ends the process it was meant for, and never one that reused its PID" {
+    provide { std.sys.Host, Pidfd } {
+        for signal in [Signal.Quit, Signal.Kill] {
+            let key = sleeper()?
+            assert send(memscope.collector.Key { start: key.start + 1, ..key }, signal).is_none()
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert started(key.pid) == .Some(key.start)
+            assert send(key, signal).is_none()
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert started(key.pid).is_none()
+        }
+    }
+}

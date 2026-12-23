@@ -1,0 +1,41 @@
+/// What the user has chosen, kept between runs in `$XDG_CONFIG_HOME/memscope/config.json`.
+namespace memscope.settings
+
+@derive(Copy, Eq, std.Json)
+pub enum Theme { System, Light, Dark }
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub group: memscope.tree.Group = .App
+    pub rollup: bool = true
+    pub sort: memscope.tree.Column = .InRam
+    pub descending: bool = true
+    /// Columns left out of the table.
+    pub hidden: Vec<memscope.tree.Column> = []
+    /// Seconds between samples while the window is focused.
+    pub refresh: u64 = 2
+    pub theme: Theme = .System
+    /// The name of the display server's process, for sessions where it can't be found.
+    pub compositor: str = ""
+}
+
+/// The settings on disk, or the defaults when there are none or they can't be understood.
+pub fn load() -> Settings needs { std.sys.Fs, std.sys.Env } {
+    let path = file() ?? return Settings {}
+    let text = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(path, mut text)?
+        std.json.decode_bytes<Settings>(text)?
+    } catch { std.sys.IoError { .. } => Settings {}, std.json.Bad { .. } => Settings {} }
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = file() ?? return ()
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(s)}\n"))?
+}
+
+priv fn file() -> Option<str> needs { std.sys.Env } {
+    let dir = std.sys.config_dir() ?? return .None
+    .Some(std.path.join(dir, "memscope/config.json"))
+}
