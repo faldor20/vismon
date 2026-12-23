@@ -2,6 +2,10 @@
 
 A small process monitor for Linux that accounts for all memory: RAM, GPU buffers and swap, per process and grouped by app. It is short for viscera monitor. [SPEC.md](SPEC.md) explains what is measured and how.
 
+![The vismon window: a bar of what fills RAM, a table of apps, and graphs for the selected one](docs/screenshot.png)
+
+*Shown with example data.*
+
 It needs x86-64, a Wayland or X11 session, and a Vulkan driver.
 
 ## Install
