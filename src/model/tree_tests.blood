@@ -128,17 +128,45 @@ test "disk use adds up over what can be read, and what can't sorts after what do
 
 test "network use adds up, and what a container can't tell stays blank" {
     let s = snap([
-        Fake { pid: 10, network: .Some(vismon.network.Use { down: .Some(5), up: .Some(1), total_down: 50, local: .Some(2), connections: .Some(3) }) }
-        Fake { pid: 11, ppid: 10, network: .Some(vismon.network.Use { down: .Some(7), up: .Some(0), total_down: 70, partial: true }) }
-        Fake { pid: 20, network: .Some(vismon.network.Use { down: .Some(9), up: .Some(0) }) }, Fake { pid: 30 }
+        Fake { pid: 10, network: .Some(vismon.network.Use { external: vismon.network.Carried { down: .Some(5), up: .Some(1), total_down: 50, connections: .Some(3) }, local: .Some(vismon.network.Carried { down: .Some(2) }) }) }
+        Fake { pid: 11, ppid: 10, network: .Some(vismon.network.Use { external: vismon.network.Carried { down: .Some(7), up: .Some(0), total_down: 70 }, partial: true }) }
+        Fake { pid: 20, network: .Some(vismon.network.Use { external: vismon.network.Carried { down: .Some(9), up: .Some(0) } }) }, Fake { pid: 30 }
     ], .None)
     let order = Order {}
     let r = arrange(s, Choice { sort: .Network }, mut order, false)
     assert [x.key.pid for x in r] == [10, 20, 30]
     let n = r[0].usage.network ?? vismon.network.Use {}
-    assert n.rate() == .Some(13) && n.total_down == 120 && n.local == .Some(2) && n.connections == .Some(3) && n.partial
-    assert n.quality.latency().is_none() && r[2].usage.network.is_none()
+    assert n.external.rate() == .Some(13) && n.external.total_down == 120 && n.local is .Some(l) && l.rate() == .Some(2) && n.external.connections == .Some(3) && n.partial
+    assert n.external.quality.latency().is_none() && r[2].usage.network.is_none()
     assert [x.key.pid for x in arrange(s, Choice { sort: .Connections }, mut order, false)] == [10, 20, 30]
+}
+
+test "the traffic shown decides the order, the totals and what is hidden" {
+    let s = snap([
+        Fake { pid: 10, network: .Some(traffic(5, 100)) }, Fake { pid: 11, ppid: 10, network: .Some(traffic(1, 300)) }
+        Fake { pid: 20, network: .Some(traffic(9, 0)) }
+        Fake { pid: 30, network: .Some(traffic(2, 200)) }
+    ], .None)
+    let order = Order {}
+    assert moved(s, .External, true, mut order) == "20=9 10=6 30=2 "
+    assert moved(s, .Local, true, mut order) == "10=400 30=200 20=0 "
+    assert moved(s, .All, true, mut order) == "10=406 30=202 20=9 "
+    assert moved(s, .External, false, mut order) == "20=9 10=5+1 30=2 "
+    assert moved(s, .Local, false, mut order) == "30=200 10=100+300 20=0 "
+}
+
+/// Each process with the rate it shows, and the rate hidden below it.
+priv fn moved(s: vismon.collector.Snapshot, shown: vismon.network.Traffic, rollup: bool, mut order: Order) -> str {
+    let out = ""
+    for r in arrange(s, Choice { sort: .Network, headline: .Network, traffic: shown, rollup }, mut order, false) {
+        let rate = if r.usage.carried(shown) is .Some(c) { c.rate() ?? 0 } else { 0 }
+        out.push("${r.key.pid}=$rate${if r.hidden is .Some(h) { "+$h" } else { "" }} ")
+    }
+    move out
+}
+
+priv fn traffic(external: u64, local: u64) -> vismon.network.Use {
+    vismon.network.Use { external: vismon.network.Carried { down: .Some(external), up: .Some(0) }, local: .Some(vismon.network.Carried { down: .Some(0), up: .Some(local) }) }
 }
 
 priv fn ten_first(s: vismon.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }

@@ -1,0 +1,145 @@
+/// The pane's list of a process's connections.
+namespace vismon.window
+
+/// How many connections are listed.
+const LISTED: u64 = 50
+const LINE_H: f32 = 19.0
+/// As tall as the two graphs beside it.
+const LIST_H: f32 = 7.0 * LINE_H
+
+/// Why some connections of a process, or of those under it, are missing.
+@derive(Copy, Eq, Show) enum Unseen { None, Container, Refused }
+
+struct Listing {
+    /// The busiest first, as places in the snapshot's list.
+    shown: Vec<u64>
+    more: u64
+    /// Connections of the kind that isn't shown.
+    hidden: u64
+    unseen: Unseen
+}
+
+/// The connections of `processes`, given as places in the snapshot.
+fn listing(snap: vismon.collector.Snapshot, processes: Vec<u64>, traffic: vismon.network.Traffic) -> Listing {
+    let all = snap.connections
+    let whose: Set<vismon.collector.Key> = Set.new()
+    let unseen = Unseen.None
+    for i in processes {
+        let p = snap.processes[i]
+        whose.insert(p.key)
+        if p.network is .Some(use) { if use.external.connections.is_none() { unseen = .Container } } else if unseen is .None { unseen = .Refused }
+    }
+    let theirs = [n for n in 0..all.len() if whose.contains(all[n].owner)]
+    let shown = [n for n in theirs if traffic is .All || all[n].local == (traffic is .Local)]
+    let hidden = theirs.len() - shown.len()
+    shown.sort_by { a, b => busy(all[b]).cmp(busy(all[a])).then(all[a].id.cmp(all[b].id)) }
+    let more = shown.len().saturating_sub(LISTED)
+    shown.truncate(LISTED)
+    Listing { shown: move shown, more, hidden, unseen }
+}
+
+priv fn busy(c: vismon.network.Connection) -> u64 { (c.down ?? 0) + (c.up ?? 0) }
+
+/// The selected process, and those under it when they count.
+fn State.counted(s: State, d: Selected, snap: vismon.collector.Snapshot) -> Vec<u64> {
+    let i = snap.find(d.key) ?? return []
+    if !d.total { return [i] }
+    // As for the graphs, the flat list has totals too.
+    if s.choice.group is .None { vismon.tree.Forest.of(snap, .App).members(i) } else { s.forest.members(i) }
+}
+
+/// Draws the list, and returns an explanation of the connection under the pointer.
+fn connections(d: Selected, s: State, width: f32, st: Styles, mut v: ui.View<Msg>) -> str {
+    let hint = ""
+    let traffic = s.choice.traffic
+    v.col("connections", ui.Box { w: .Fixed(width), h: .Fixed(TITLES_H + 4.0 + LIST_H), gap: 4.0 }) { mut v =>
+        if d.exited { v.text("none", "Its connections closed when it exited", st.muted); return () }
+        let snap = s.snap ?? return ()
+        let list = listing(snap, s.counted(d, snap), traffic)
+        if list.shown.is_empty() { v.text("none", absent(list, traffic), st.muted); return () }
+        let all = snap.connections
+        titles(list, traffic, st, mut v)
+        v.scroll("list", ui.Box { h: .Fixed(LIST_H) }) { mut v =>
+            for n in list.shown {
+                let c = all[n]
+                if v.hover_within(v.scope_id().child("${c.id}")) { hint = "${c.remote}${if c.local { ", on this machine" } else { "" }}. ${explain(c.holdup)}" }
+                line(c, traffic is .All, s.dark(), st, mut v)
+            }
+            if list.more > 0 { v.text_box("more", "${list.more} more, less busy", .Fill, .Fixed(LINE_H), st.muted) }
+            if !(list.unseen is .None) { v.text_box("unseen", "Some of these processes have connections that can't be seen", .Fill, .Fixed(LINE_H), st.muted) }
+        }
+    }
+    move hint
+}
+
+/// What's shown instead of an empty list.
+fn absent(list: Listing, traffic: vismon.network.Traffic) -> str {
+    let out: Vec<str> = []
+    if list.hidden == 1 { out.push("1 ${other(traffic)} connection hidden") }
+    if list.hidden > 1 { out.push("${list.hidden} ${other(traffic)} connections hidden") }
+    match list.unseen {
+        .Container => out.push("Connections inside a container can't be seen, only what its interfaces carry")
+        .Refused => out.push("Its connections can't be read. If its unit or container has traffic, the first process there shows it.")
+        .None => ()
+    }
+    if out.is_empty() { "No TCP connections" } else { std.text.join(out, ". ") }
+}
+
+/// The kind of traffic that isn't shown.
+priv fn other(shown: vismon.network.Traffic) -> str { if shown is .Local { "external" } else { "local" } }
+
+const TITLES_H: f32 = 18.0
+const RATE_W: f32 = 62.0
+const WAIT_W: f32 = 54.0
+const HOLDUP_W: f32 = 142.0
+
+priv fn titles(list: Listing, traffic: vismon.network.Traffic, st: Styles, mut v: ui.View<Msg>) {
+    let right = v.style(ui.Style { color: .Some(st.ink.t.muted), font: ui.Font.aligned(SMALL, ui.FACE_REGULAR, .Right) })
+    let count = list.shown.len() + list.more
+    let hidden = if list.hidden == 0 { "" } else { ", ${list.hidden} ${other(traffic)} hidden" }
+    v.row("titles", ui.Box { h: .Fixed(TITLES_H), gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("remote", "$count ${if count == 1 { "connection" } else { "connections" }}$hidden", .Fill, .Hug, st.muted)
+        v.text_box("down", "Down", .Fixed(RATE_W), .Hug, right)
+        v.text_box("up", "Up", .Fixed(RATE_W), .Hug, right)
+        v.text_box("latency", "Latency", .Fixed(WAIT_W), .Hug, right)
+        v.text_box("best", "Best", .Fixed(WAIT_W), .Hug, right)
+        v.text_box("resent", "Resent", .Fixed(WAIT_W), .Hug, right)
+        v.text_box("holdup", "Held back by", .Fixed(HOLDUP_W), .Hug, st.muted)
+    }
+}
+
+/// `marked` is whether to say that it's a local one. A line is only drawn again when its text has
+/// changed, as most connections are idle.
+priv fn line(c: vismon.network.Connection, marked: bool, dark: bool, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    let look = v.style(ui.Style { hover_bg: .Some(i.t.surface), radius: 3.0 })
+    let clip = v.style(ui.Style { clip_children: true })
+    let address = v.style(ui.Style { color: .Some(i.t.text), font: ui.Font.sized(SMALL, ui.FACE_REGULAR) })
+    let rates = [rate(c.down), rate(c.up)]
+    let quality = [wait(c.latency), wait(c.best_latency), resent(c.resent)]
+    let text = "${c.remote} $marked ${rates[0]} ${rates[1]} ${quality[0]} ${quality[1]} ${quality[2]} ${name(c.holdup)} $dark"
+    v.row_rev("${c.id}", text.hash(), ui.Box { h: .Fixed(LINE_H), gap: 8.0, align: .Center, style: look }) { mut v =>
+        v.on_click(.Nothing)
+        v.row("remote", ui.Box { gap: 8.0, align: .Center, style: clip }) { mut v =>
+            v.text("address", c.remote, address)
+            if marked && c.local { v.text("local", "local", st.muted) }
+        }
+        for i in 0..2u64 { v.col_ix(i, ui.Box { w: .Fixed(RATE_W) }) { mut v => v.text_box("n", rates[i], .Fill, .Hug, st.num) } }
+        for i in 0..3u64 { v.col_ix(i + 2, ui.Box { w: .Fixed(WAIT_W) }) { mut v => v.text_box("n", quality[i], .Fill, .Hug, st.num) } }
+        v.text_box("holdup", name(c.holdup), .Fixed(HOLDUP_W), .Hug, if c.holdup is .Nothing { st.muted } else { address })
+    }
+}
+
+fn name(h: vismon.network.Holdup) -> str {
+    match h { .Program => "this app, reading slowly", .Peer => "the other end", .Buffer => "this app's buffer", .Network => "the network", .Nothing => "nothing" }
+}
+
+priv fn explain(h: vismon.network.Holdup) -> str {
+    match h {
+        .Program => "Data that arrived is waiting for the app to read it."
+        .Peer => "The other end has no room for more data."
+        .Buffer => "The app's send buffer is too small to keep the connection busy."
+        .Network => "It was sending most of the time, and nothing but the network slowed it."
+        .Nothing => "Nothing is seen to hold it back. What slows a download can often only be seen at the other end."
+    }
+}

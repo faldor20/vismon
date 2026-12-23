@@ -117,7 +117,7 @@ test "each drive and interface has a graph, with gaps while it's gone" {
     // Kept in units of 16 bytes, rounded up.
     assert d[3].rates.read == .Some(400) && d[3].rates.write == .Some(16) && d[0].rates.read == .Some(0)
     let l = h.link("sda")
-    assert l.len() == 2 && l[1].rates.down == .Some(64) && l[1].rates.up == .Some(0) && l[1].rates.read.is_none()
+    assert l.len() == 2 && l[1].rates.external.down == .Some(64) && l[1].rates.external.up == .Some(0) && l[1].rates.read.is_none()
     assert h.drive("sdb").is_empty()
 }
 
@@ -159,19 +159,49 @@ test "a minute waits for disk and network readings alike" {
     h.see(wrote(0, .None, 0), .None)
     let both = wrote(30, .Some(0), 160)
     both.network.since = .Some(0)
-    both.processes[0].network = .Some(vismon.network.Use { down_now: .Some(320), up_now: .Some(0) })
+    both.processes[0].network = .Some(received(320, 16))
     h.see(both, .None)
     // Only the disk's.
     h.see(wrote(62, .Some(30), 160), .None)
     assert h.steps(PARENT, false, .SixHours).len() == 1
     let last = wrote(70, .Some(62), 160)
     last.network.since = .Some(30 * SECOND)
-    last.processes[0].network = .Some(vismon.network.Use { down_now: .Some(1600), up_now: .Some(0) })
+    last.processes[0].network = .Some(received(1600, 0))
     h.see(last, .None)
     h.see(wrote(72, .None, 0), .None)
     let s = h.steps(PARENT, false, .SixHours)
     assert s.len() == 2 && s[0].to == 70 * SECOND
     // 30 s at 320 and 40 s at 1600, rounded up to 16 bytes.
-    assert s[0].rates.down == .Some(1056) && s[0].peak_rates.down == .Some(1600) && s[0].rates.write == .Some(160)
-    assert [x.rates.down ?? 7 for x in h.steps(PARENT, false, .TenMinutes)] == [320, 1600, 1600, 7]
+    assert s[0].rates.external.down == .Some(1056) && s[0].peak_rates.external.down == .Some(1600) && s[0].rates.write == .Some(160)
+    assert [x.rates.external.down ?? 7 for x in h.steps(PARENT, false, .TenMinutes)] == [320, 1600, 1600, 7]
+}
+
+priv fn received(external: u64, local: u64) -> vismon.network.Use {
+    vismon.network.Use { external: vismon.network.Carried { down_now: .Some(external), up_now: .Some(0) }, local: .Some(vismon.network.Carried { down_now: .Some(local), up_now: .Some(0) }) }
+}
+
+test "external, local and all traffic have peaks of their own" {
+    let h = History.new()
+    h.see(snap(0, 1, false), .None)
+    for (at, use) in [(30u64, received(1600, 0)), (60, received(160, 800))] {
+        let s = snap(at, 1, false)
+        s.network.since = .Some((at - 30) * SECOND)
+        s.processes[0].network = .Some(use)
+        h.see(s, .None)
+    }
+    let m = h.steps(PARENT, false, .SixHours)[0]
+    assert [m.peak_rates.of(t).down ?? 7 for t in [vismon.network.Traffic.External, .Local, .All]] == [1600, 800, 1600]
+    assert [m.rates.of(t).down ?? 7 for t in [vismon.network.Traffic.External, .Local, .All]] == [880, 400, 1280]
+    assert [x.rates.all.down ?? 7 for x in h.steps(PARENT, false, .TenMinutes)] == [1600, 960]
+}
+
+test "a container has no local traffic to show, but all of it is what it has" {
+    let h = History.new()
+    h.see(snap(100, 1, false), .None)
+    let s = snap(102, 1, false)
+    s.network.since = .Some(100 * SECOND)
+    s.processes[0].network = .Some(vismon.network.Use { external: vismon.network.Carried { down_now: .Some(320), up_now: .Some(0) }, partial: true })
+    h.see(s, .None)
+    let last = h.steps(PARENT, false, .Minute)[1]
+    assert last.rates.local.down.is_none() && last.rates.all.down == .Some(320)
 }

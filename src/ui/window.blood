@@ -11,6 +11,8 @@ pub enum Msg {
     Filter { text: str }
     Rollup
     Group { by: vismon.tree.Group }
+    /// Picks which connections count.
+    Traffic { shown: vismon.network.Traffic }
     /// Opens or closes the settings panel.
     Settings
     Refresh { seconds: u64 }
@@ -97,7 +99,7 @@ pub fn State.settings(s: State) -> vismon.settings.Settings {
     let all = s.layouts.clone()
     all[place(PAGES, s.page)] = s.layout()
     vismon.settings.Settings {
-        page: s.page, group: c.group, rollup: c.rollup, sort: all[0].sort, descending: all[0].descending
+        page: s.page, group: c.group, rollup: c.rollup, traffic: c.traffic, sort: all[0].sort, descending: all[0].descending
         hidden: all[0].hidden.clone(), disk: all[1].clone(), network: all[2].clone()
         refresh: s.refresh, theme: s.theme, compositor: s.compositor.clone()
     }
@@ -136,7 +138,7 @@ priv fn State.restore_layout(mut s: State) {
 
 pub fn State.restore(set: vismon.settings.Settings, desktop_dark: bool) -> State {
     let s = State {
-        choice: vismon.tree.Choice { group: set.group, rollup: set.rollup }
+        choice: vismon.tree.Choice { group: set.group, rollup: set.rollup, traffic: set.traffic }
         page: set.page, layouts: layouts(set)
         refresh: std.num.max(set.refresh, 1), theme: set.theme, compositor: set.compositor.clone()
         desktop_dark
@@ -364,6 +366,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.snap is .Some(snap) { s.forest = vismon.tree.Forest.of(snap, by) }
             hold = false
         }
+        .Traffic { shown } => { s.choice.traffic = shown; hold = false }
         .Settings => { s.configuring = !s.configuring; return () }
         .Refresh { seconds } => { s.refresh = seconds; return () }
         .Theme { to } => { s.theme = to; return () }
@@ -539,9 +542,10 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
             if !about.is_empty() { hint = move about }
             let over = table(s, snap, st, mut v)
             s.over_rows.set(over is .Some(_))
-            if over is .Some(i) { hint = describe(s.page, s.rows[i], snap) }
+            if over is .Some(i) { hint = describe(s.page, s.rows[i], s.choice.traffic, snap) }
             if s.selected is .Some(d) {
-                detail(d, s, snap.uptime, snap.system.total, st, mut v)
+                let about = detail(d, s, snap.uptime, snap.system.total, st, mut v)
+                if !about.is_empty() { hint = move about }
             }
             v.text_box("hint", if hint.is_empty() { "${snap.processes.len()} processes" } else { move hint }, .Fill, .Fixed(18.0), st.muted)
         } else {
@@ -660,9 +664,14 @@ priv fn toolbar(s: State, st: Styles, mut v: ui.View<Msg>) {
     let t = st.ink.t
     let field = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(if s.choice.filter.is_empty() { t.subtle } else { t.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     v.row("tools", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-        v.field("filter", "Filter by name, command or PID", s.choice.filter, ui.FieldSpec { w: .Fixed(300.0), h: .Fixed(30.0), style: field }) { move text => .Filter { text: move text } }
+        v.field("filter", "Filter by name, command or PID", s.choice.filter, ui.FieldSpec { w: .Fixed(if s.page is .Network { 240.0 } else { 300.0 }), h: .Fixed(30.0), style: field }) { move text => .Filter { text: move text } }
         check("Roll up children", s.choice.rollup, .Rollup, st, mut v)
         v.spacer("gap", .Fill, .Hug)
+        if s.page is .Network {
+            v.text("shown", "Traffic", st.muted)
+            let kinds: [vismon.network.Traffic; 3] = [.External, .Local, .All]
+            ui.kit.segments(mut v, "traffic", ["External", "Local", "All"], place(kinds, s.choice.traffic), 222.0, kit(s.dark())) { i => .Traffic { shown: kinds[i] } }
+        }
         v.text("by", "Group by", st.muted)
         let groups: [vismon.tree.Group; 3] = [.App, .Parent, .None]
         ui.kit.segments(mut v, "group", ["App", "Parent", "None"], place(groups, s.choice.group), 200.0, kit(s.dark())) { i => .Group { by: groups[i] } }
@@ -715,21 +724,21 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) -> str {
     let right = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Right) })
     let arrow = if c.descending { "↓" } else { "↑" }
     let share = share_column(s.page)
-    let hint = ""
+    let pointed: Option<u64> = .None
+    let all = columns(s.page)
     v.row("head", ui.Box { gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
         v.button_box("name", if c.sort is .Name { "Name $arrow" } else { "Name" }, .Fill, .Fixed(20.0), left, .Sort { by: .Name })
-        let all = columns(s.page)
         for i in 0..all.len() {
             let col = all[i]
             if !s.shows(col.by) { continue }
-            if v.hover_within(v.scope_id().index(i)) { hint = col.about.clone() }
+            if v.hover_within(v.scope_id().index(i)) { pointed = .Some(i) }
             v.col_ix(i, ui.Box { w: .Fixed(col.w) }) { mut v =>
                 v.button_box("sort", if c.sort == col.by { "$arrow ${col.title}" } else { col.title.clone() }, .Fill, .Fixed(20.0), right, .Sort { by: col.by })
             }
         }
         v.text_box("share", share.title, .Fixed(share.w), .Fixed(20.0), left)
     }
-    move hint
+    if pointed is .Some(i) { if s.page is .Network { "${all[i].about} ${note(all[i].by, c.traffic)}" } else { all[i].about.clone() } } else { "" }
 }
 
 /// Draws the rows, and returns which one the pointer is over.
@@ -765,8 +774,8 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
                     if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${if s.page is .Memory { vismon.format.size(size) } else { vismon.format.rate(size) }}", faint) }
                 }
-                for n in 0..all.len() { if !s.shows(all[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", cell(u, all[n].by), .Fill, .Hug, num) } }
-                v.row("share", ui.Box { w: .Fixed(share_w), h: .Fixed(8.0), style: track }) { mut v => share(s.page, u, snap, share_w, st.ink, mut v) }
+                for n in 0..all.len() { if !s.shows(all[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", cell(u, all[n].by, s.choice.traffic), .Fill, .Hug, num) } }
+                v.row("share", ui.Box { w: .Fixed(share_w), h: .Fixed(8.0), style: track }) { mut v => share(s.page, u, s.choice.traffic, snap, share_w, st.ink, mut v) }
             }
         }
     }

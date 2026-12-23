@@ -65,22 +65,22 @@ priv fn Bench.tick(mut b: Bench, seconds: u64, procs: [Fake], sockets: [vismon.s
     b.flows.read(members, held, b.now, .Full, mut b.buf)
 }
 
-/// Bytes received in all and both ways locally a second, or -1 where it isn't known.
-priv fn Bench.down(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) { u.total_down.to_i64() } else { -1 } }
-priv fn Bench.count(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) && u.connections is .Some(n) { n.to_i64() } else { -1 } }
+/// Bytes received from other machines in all, and connections with them, or -1 where it isn't known.
+priv fn Bench.down(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) { u.external.total_down.to_i64() } else { -1 } }
+priv fn Bench.count(b: Bench, pid: u32) -> i64 { if b.flows.used(key(pid, 0)) is .Some(u) && u.external.connections is .Some(n) { n.to_i64() } else { -1 } }
 
 test "a process is charged for what its connections carry while watched" {
     provide { std.sys.MemFs, Numbered, Closing } {
         let b = Bench {}
         b.tick(0, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 9000)])?
         // The first list says nothing about when any of it was.
-        assert b.down(10) == 0 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(u) && u.down.is_none()
+        assert b.down(10) == 0 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(u) && u.external.down.is_none()
         // A connection seen later is counted from its start.
         b.tick(2, [Fake { pid: 10, holds: .Some([5, 6]) }], [socket(5, 11_000), socket(6, 3000)])?
         assert b.down(10) == 5000 && b.count(10) == 2
-        assert b.flows.used(key(10, 0)) is .Some(v) && v.down == .Some(2500) && v.up == .Some(250) && v.local == .Some(0) && !v.partial
+        assert b.flows.used(key(10, 0)) is .Some(v) && v.external.down == .Some(2500) && v.external.up == .Some(250) && v.local is .Some(near) && near.rate() == .Some(0) && !v.partial
         b.tick(10, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 11_000)])?
-        assert b.down(10) == 5000 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(w) && w.down == .Some(0)
+        assert b.down(10) == 5000 && b.count(10) == 1 && b.flows.used(key(10, 0)) is .Some(w) && w.external.down == .Some(0)
     }
 }
 
@@ -101,7 +101,7 @@ test "a reused PID starts from nothing" {
         b.tick(0, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 100)])?
         b.tick(2, [Fake { pid: 10, holds: .Some([5, 0]) }], [socket(5, 900)])?
         b.tick(2, [Fake { pid: 10, start: 700, holds: .Some([6, 0]) }], [socket(6, 40)])?
-        assert b.flows.used(key(10, 0)).is_none() && b.flows.used(key(10, 700)) is .Some(u) && u.total_down == 40
+        assert b.flows.used(key(10, 0)).is_none() && b.flows.used(key(10, 700)) is .Some(u) && u.external.total_down == 40
     }
 }
 
@@ -154,7 +154,7 @@ test "a connection waits a while for its owner to be found" {
     }
 }
 
-test "connections that stay on the machine count as local, and as nothing else" {
+test "connections that stay on the machine count as local, and not as external" {
     provide { std.sys.MemFs, Numbered, Closing } {
         let b = Bench {}
         let p = Fake { pid: 10, holds: .Some([5, 0]) }
@@ -162,8 +162,11 @@ test "connections that stay on the machine count as local, and as nothing else" 
         b.tick(0, [p], [near])?
         b.tick(2, [p], [vismon.sockets.Socket { received: 1000, sent: 3000, resent: 10, ..near }])?
         let u = b.flows.used(key(10, 0)) ?? Use {}
-        assert u.local == .Some(2000) && u.down == .Some(0) && u.total_down == 0 && u.connections == .Some(1)
-        assert u.quality.latency().is_none() && u.quality.resends().is_none() && b.flows.traced.down == 0
+        let near = u.local ?? Carried {}
+        assert near.down == .Some(500) && near.up == .Some(1500) && near.total_down == 1000 && near.total_up == 3000 && near.connections == .Some(1)
+        assert near.quality.latency() == .Some(0.05) && near.quality.resends().is_some()
+        assert u.external.rate() == .Some(0) && u.external.total_down == 0 && u.external.connections == .Some(0) && u.external.quality.latency().is_none()
+        assert b.flows.traced.down == 0 && b.flows.quality().latency().is_none() && b.flows.local().rate() == .Some(2000)
     }
 }
 
@@ -175,10 +178,10 @@ test "latency is weighted by traffic, and what was resent covers a minute" {
         let idle = vismon.sockets.Socket { sent: 0, round_trip: 90_000, ..socket(6, 0) }
         b.tick(0, [p], [busy, idle])?
         b.tick(2, [p], [vismon.sockets.Socket { received: 2, sent: 4, resent: 1, ..busy }, idle])?
-        assert b.flows.used(key(10, 0)) is .Some(u) && u.quality.latency() == .Some(20.0) && u.quality.resends() == .Some(25.0)
+        assert b.flows.used(key(10, 0)) is .Some(u) && u.external.quality.latency() == .Some(20.0) && u.external.quality.resends() == .Some(25.0)
         assert b.flows.quality().latency() == .Some(20.0)
         b.tick(60, [p], [vismon.sockets.Socket { received: 2, sent: 4, resent: 1, ..busy }, idle])?
-        assert b.flows.used(key(10, 0)) is .Some(v) && v.quality.resends().is_none() && v.quality.latency() == .Some(50.0)
+        assert b.flows.used(key(10, 0)) is .Some(v) && v.external.quality.resends().is_none() && v.external.quality.latency() == .Some(50.0)
     }
 }
 
@@ -214,7 +217,7 @@ test "a container is charged for what its interfaces carry, and to its first pro
         assert b.down(30) == 0
         inside(30, 9000)?
         b.tick(2, all, [])?
-        assert b.down(30) == 4000 && b.flows.used(key(30, 0)) is .Some(u) && u.partial && u.down == .Some(2000) && u.up == .Some(200) && u.local.is_none() && u.connections.is_none()
+        assert b.down(30) == 4000 && b.flows.used(key(30, 0)) is .Some(u) && u.partial && u.external.down == .Some(2000) && u.external.up == .Some(200) && u.local.is_none() && u.external.connections.is_none()
         assert b.down(31) == -1 && b.flows.contained.down == 4000 && b.flows.traced.down == 0
         // Loopback alone is a sandbox's, not a container's.
         assert b.down(40) == 0
@@ -274,4 +277,54 @@ test "what holds a connection back is told from how it spent its time" {
     assert holdup(a, vismon.sockets.Socket { held_by_buffer: 800_000, ..b }, ns) is .Buffer
     assert holdup(a, vismon.sockets.Socket { held_by_peer: 700_000, held_by_buffer: 700_000, ..b }, ns) is .Network
     assert holdup(a, vismon.sockets.Socket { sending: 1_900_000, ..a }, ns) is .Nothing
+}
+
+test "each connection is listed with its owner and what it carried each way" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let own = vismon.sockets.Socket { remote: vismon.address.Address { lo: 1 }, round_trip: 40, ..socket(6, 0) }
+        let far = vismon.sockets.Socket { round_trip: 30_000, best_round_trip: 12_000, resent: 0, ..socket(5, 0) }
+        let db = vismon.sockets.Socket { cgroup: SERVICE_ID, ..socket(7, 0) }
+        let app = Fake { pid: 10, holds: .Some([5, 6]) }
+        let service = Fake { pid: 20, service: true, holds: .None }
+        b.tick(0, [app, service], [far, own, db, socket(8, 0)])?
+        b.tick(2, [app, service], [vismon.sockets.Socket { received: 8000, sent: 1000, resent: 10, ..far }, vismon.sockets.Socket { received: 600, sent: 200, ..own }, db, socket(8, 50)])?
+        let all = b.flows.connections()
+        all.sort_by { x, y => x.id.cmp(y.id) }
+        // Nobody holds the last one.
+        assert [x.id for x in all] == [5, 6, 7] && [x.owner.pid for x in all] == [10, 10, 20]
+        assert all[0].remote == "1.1.1.1:443" && all[0].down == .Some(4000) && all[0].up == .Some(500) && all[0].resent == .Some(1.0)
+        assert all[0].latency == .Some(30.0) && all[0].best_latency == .Some(12.0) && !all[0].local
+        assert all[1].remote == "[::1]:443" && all[1].local && all[1].down == .Some(300) && all[1].up == .Some(100)
+    }
+}
+
+test "all traffic is external and local together, with the quality of external connections" {
+    let far = Carried { down: .Some(5), up: .Some(1), total_down: 50, connections: .Some(3), quality: Quality { delay: 60.0, weight: 2.0, sent: 100, resent: 50 } }
+    let near = Carried { down: .Some(7), up: .Some(2), total_down: 9, connections: .Some(2), quality: Quality { delay: 0.1, weight: 10.0, sent: 900, resent: 0 } }
+    let u = Use { external: far, local: .Some(near) }
+    assert u.of(.External) is .Some(e) && e.rate() == .Some(6) && u.of(.Local) is .Some(l) && l.rate() == .Some(9)
+    assert u.of(.All) is .Some(a) && a.down == .Some(12) && a.up == .Some(3) && a.total_down == 59 && a.connections == .Some(5)
+    assert u.of(.All) is .Some(b) && b.quality.latency() == .Some(30.0) && b.quality.resends() == .Some(50.0)
+    // A container's is external, as far as anyone can tell.
+    let c = Use { external: far, partial: true }
+    assert c.of(.Local).is_none() && c.of(.All) is .Some(d) && d.rate() == .Some(6)
+    // Beside one, what is known of the others' still counts.
+    assert c.add(u).of(.Local) is .Some(m) && m.rate() == .Some(9) && c.add(u).of(.All) is .Some(n) && n.rate() == .Some(21)
+}
+
+test "local traffic between two processes is one's Up and the other's Down" {
+    provide { std.sys.MemFs, Numbered, Closing } {
+        let b = Bench {}
+        let here = vismon.address.Address.v4(0x7F000001)
+        let server = vismon.sockets.Socket { remote: here, ..socket(5, 0) }
+        let client = vismon.sockets.Socket { remote: here, ..socket(6, 0) }
+        let procs = [Fake { pid: 10, holds: .Some([5, 0]) }, Fake { pid: 11, holds: .Some([6, 0]) }]
+        b.tick(0, procs, [server, client])?
+        b.tick(2, procs, [vismon.sockets.Socket { sent: 4000, ..server }, vismon.sockets.Socket { received: 4000, ..client }])?
+        let up = (b.flows.used(key(10, 0)) ?? Use {}).of(.Local) ?? Carried {}
+        let down = (b.flows.used(key(11, 0)) ?? Use {}).of(.Local) ?? Carried {}
+        assert up.up == .Some(2000) && up.down == .Some(0) && down.down == .Some(2000) && down.up == .Some(0)
+        assert b.flows.local().up == .Some(2000) && b.flows.local().down == .Some(2000)
+    }
 }

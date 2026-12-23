@@ -24,11 +24,25 @@ pub struct Settings {
     pub hidden: Vec<vismon.tree.Column> = []
     pub disk: Layout = Layout { sort: .Disk }
     pub network: Layout = Layout { sort: .Network }
+    pub traffic: vismon.network.Traffic = .External
     /// Seconds between samples while the window is focused.
     pub refresh: u64 = 2
     pub theme: Theme = .System
     /// The name of the display server's process, for sessions where it can't be found.
     pub compositor: str = ""
+}
+
+/// A value from another version counts as the default, rather than spoiling the whole file.
+impl std.Json for vismon.network.Traffic {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, match x { .External => "External", .Local => "Local", .All => "All" }) }
+    fn from_json(bytes: [u8], mut at: u64) -> vismon.network.Traffic fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> vismon.network.Traffic fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let text = bytes[start..at]
+        if text == b"\"Local\"" { .Local } else if text == b"\"All\"" { .All } else { .External }
+    }
+    fn absent() -> vismon.network.Traffic fails { std.json.Bad } { .External }
 }
 
 /// The settings on disk, or the defaults when there are none or they can't be understood.

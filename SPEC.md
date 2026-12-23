@@ -149,8 +149,9 @@ A control on the Network page, next to Group: **External**, **Local** or **All**
 - Latency and Resent cover the connections shown. With All they leave out local ones, whose near-zero latency would hide the real one.
 - Share of network is measured against what the interfaces carried for External, all traced local traffic for Local, and the two together for All.
 - Local traffic between two processes counts for both, as one's Up and the other's Down. A row that holds both ends shows both.
-- A container's figure is external, since its interfaces don't tell the two apart.
-- If the selected process has connections that aren't shown, the list says how many: "3 local connections hidden".
+- A container's figure is external, since its interfaces don't tell the two apart. With Local it is blank.
+- If the selected process has connections that aren't shown, the list's title says how many: "6 connections, 3 local hidden".
+- An unknown value in the settings file counts as External, and leaves the other settings alone.
 
 ### Process table
 
@@ -215,7 +216,7 @@ With rollup on, a parent and its children overlap by design. Any footer sum ther
 - CPU graph on the same time axis. One crosshair reads both; without it the readings are the latest.
 - On the Disk page the two graphs are Read and Write, and on the Network page Down and Up. The same process stays selected when the page changes.
 - Disk facts add writes cancelled because the file was deleted first, and the unit's own Read, Write and Re-read.
-- On the Network page a list of connections follows the graphs (see Connections).
+- On the Network page the two graphs are smaller and above each other, to make room for a list of connections beside them (see Connections).
 - Ranges: 1 minute, 10 minutes, 6 hours. The 6-hour graphs show averages, with peaks behind them.
 - Values are drawn as steps, each as wide as the time it covers, so slower sampling is visible.
 - A process that has never had children has no Self/Total switch.
@@ -233,7 +234,7 @@ The selected process's TCP connections, or with Total its descendants' too: the 
 | the other end | over half the time spent sending was limited by its receive window (`rwnd_limited`) |
 | this app's buffer | over half was limited by the send buffer (`sndbuf_limited`) |
 | the network | sending for over half the interval (`busy_time`) and none of the above |
-| nothing | otherwise |
+| nothing | otherwise, which includes a download that its sender or the network limits: that can only be seen at the other end |
 
 With All, local connections are marked local. Addresses are shown as they are, because looking up their names would create traffic and tell a name server what is being watched. For containers and for services whose connections can't be read, the pane says so instead of showing an empty list.
 
@@ -360,7 +361,7 @@ Disk and network, from a similar probe:
 | `/proc/PID/io` | 1 ms for 91 processes | every tick | every 10 s |
 | TCP sockets | 3.2 ms for 161 | every tick | every 10 s |
 | cgroup `io.stat` | 6 ms for 117 | every tick for units charged by the unit rule, the rest every 10 s | every 10 s |
-| Containers' `net/dev` | not measured, about 10 files | every tick | every 10 s |
+| Containers' `net/dev` | 0.01 ms a file | every tick | every 10 s |
 
 All pages keep recording, so their graphs have a past when opened. The counters are cumulative, so slower sampling loses detail but no bytes, apart from short connections. Opening a page samples at once if its data is older than the interval. `majflt` comes with `stat`, on every tick.
 
@@ -429,7 +430,7 @@ The main namespaces:
 - **`history`**: records each snapshot's forest, and returns the steps of a graph. Pure.
 - **`sampler`**: runs the collector on one background thread. It takes a `Plan` (interval, visible rows) and returns finished snapshots.
 - **`recent`**: turns readings of a counter into its change over the last few seconds. Pure.
-- **`window`**: the `ui` views, and the choice of interval. `pages.blood` holds what differs between the pages, and `pane.blood` the detail pane.
+- **`window`**: the `ui` views, and the choice of interval. `pages.blood` holds what differs between the pages, `pane.blood` the detail pane, and `connections.blood` its list of connections.
 - **`icons`**: finds and draws programs' icons, on a second background thread. Uses Blood's `svg` and `image` packages.
 - **`settings`**: the settings file, and the desktop's theme and icon theme.
 - **`signal`**: sends Quit and Kill.
@@ -496,7 +497,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
 6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane. Done.
 7. **Network.** Connections, owners, containers, the Network table, bars and pane. Done.
-8. **Connections.** The list in the pane, and the choice of traffic shown.
+8. **Connections.** The list in the pane, and the choice of traffic shown. Done.
 
 ## Acceptance checks
 

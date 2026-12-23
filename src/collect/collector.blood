@@ -117,7 +117,7 @@ pub struct Snapshot {
     pub unit_disk: Option<vismon.disk.Unit> = .None
     pub disk: vismon.disk.Machine = vismon.disk.Machine {}
     pub network: vismon.network.Machine = vismon.network.Machine {}
-    /// Every connection with a known owner, on the Network page.
+    /// Every connection with a known owner, as last read.
     pub connections: Vec<vismon.network.Connection> = []
     pub processes: Vec<Process>
 }
@@ -305,7 +305,7 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
         compositor: c.compositor
         disk
         network
-        connections: if focus.on(.Network) { c.network.connections() } else { [] }
+        connections: c.network.connections()
         processes
     }
     c.known.clear()

@@ -1,7 +1,7 @@
 namespace vismon.window
 
 test "every setting reaches the window and comes back" {
-    let set = vismon.settings.Settings { group: .Parent, rollup: false, sort: .Gpu, descending: false, hidden: [.Swap], refresh: 10, theme: .Dark, compositor: "Xorg" }
+    let set = vismon.settings.Settings { group: .Parent, rollup: false, sort: .Gpu, descending: false, hidden: [.Swap], traffic: .Local, refresh: 10, theme: .Dark, compositor: "Xorg" }
     assert State.restore(set, false).settings() == set
 }
 
@@ -131,10 +131,98 @@ test "a page isn't sorted by a column it doesn't have" {
 
 test "blank is unknown, 0 is none, and ~ marks a whole unit's figures" {
     let unknown = vismon.tree.Usage {}
-    for page in PAGES { for c in columns(page) { if !(page is .Memory) { assert cell(unknown, c.by) == "" } } }
-    let idle = vismon.network.Use { down: .Some(0), up: .Some(0), local: .Some(0), connections: .Some(0) }
-    let own = vismon.tree.Usage { network: .Some(idle) }
-    assert [cell(own, c.by) for c in columns(.Network)] == ["0", "0", "0", "0", "0", "0", "0", "", ""]
-    let container = vismon.tree.Usage { network: .Some(vismon.network.Use { down: .Some(2048), up: .Some(0), total_down: 5000, partial: true }) }
-    assert [cell(container, c.by) for c in columns(.Network)] == ["~2 K/s", "~2 K/s", "0", "~4 K", "0", "", "", "", ""]
+    for page in PAGES { for c in columns(page) { if !(page is .Memory) { assert cell(unknown, c.by, .All) == "" } } }
+    let idle = vismon.network.Carried { down: .Some(0), up: .Some(0), connections: .Some(0) }
+    let own = vismon.tree.Usage { network: .Some(vismon.network.Use { external: idle, local: .Some(vismon.network.Carried { down: .Some(4096), up: .Some(0) }) }) }
+    assert [cell(own, c.by, .External) for c in columns(.Network)] == ["0", "0", "0", "0", "0", "0", "", ""]
+    assert cell(own, .Down, .Local) == "4 K/s" && cell(own, .Network, .All) == "4 K/s"
+    let container = vismon.tree.Usage { network: .Some(vismon.network.Use { external: vismon.network.Carried { down: .Some(2048), up: .Some(0), total_down: 5000 }, partial: true }) }
+    assert [cell(container, c.by, .External) for c in columns(.Network)] == ["~2 K/s", "~2 K/s", "0", "~4 K", "0", "", "", ""]
+    assert [cell(container, c.by, .Local) for c in columns(.Network)] == ["", "", "", "", "", "", "", ""]
+}
+
+/// Gives the processes of `desktop` a network each, and these connections.
+priv fn State.connect(mut s: State, connections: Vec<vismon.network.Connection>) {
+    let snap = s.snap.take() ?? return ()
+    for p in mut snap.processes {
+        // 12 is a container, and 30 refuses to be read.
+        let seen: Option<u64> = if p.key.pid == 12 { .None } else { .Some(0) }
+        if p.key.pid != 30 { p.network = .Some(vismon.network.Use { external: vismon.network.Carried { connections: seen }, partial: seen.is_none() }) }
+    }
+    snap.connections = connections.clone()
+    s.receive(move snap)
+}
+
+priv fn connection(id: u64, pid: u32, down: Option<u64>) -> vismon.network.Connection {
+    vismon.network.Connection { id, owner: key(pid), remote: "10.0.0.1:443", local: false, down, up: .Some(1), latency: .None, best_latency: .None, resent: .None, holdup: .Nothing }
+}
+
+/// The IDs of the connections in the pane, how many more there are, and why others can't be seen.
+priv fn State.listed(s: State) -> (Vec<u64>, u64, Unseen) {
+    let snap = s.snap ?? return ([], 0, .None)
+    let d = s.selected ?? return ([], 0, .None)
+    let l = listing(snap, s.counted(d, snap), s.choice.traffic)
+    ([snap.connections[n].id for n in l.shown], l.more, l.unseen)
+}
+
+test "the pane lists the connections of the process, or of all under it, busiest first" {
+    let s = desktop()
+    s.connect([connection(1, 10, .Some(5)), connection(2, 11, .Some(500)), connection(3, 20, .Some(9)), connection(4, 10, .None), connection(5, 10, .Some(80))])
+    s.press([.Select { key: key(10), total: false }])
+    assert s.listed() == ([5, 1, 4], 0, .None)
+    s.press([.Select { key: key(10), total: true }])
+    assert s.listed() == ([2, 5, 1, 4], 0, .Container)
+    // The flat list has totals as well.
+    s.press([.Group { by: .None }])
+    assert s.listed() == ([2, 5, 1, 4], 0, .Container)
+    s.press([.Group { by: .Parent }])
+    assert s.listed() == ([2, 5, 3, 1, 4], 0, .Container)
+}
+
+test "the pane says why it has no connections to list" {
+    let s = desktop()
+    s.connect([connection(1, 10, .Some(5))])
+    s.press([.Select { key: key(12), total: false }])
+    assert s.listed() == ([], 0, .Container)
+    s.press([.Select { key: key(30), total: false }])
+    assert s.listed() == ([], 0, .Refused)
+    s.press([.Select { key: key(20), total: false }])
+    assert s.listed() == ([], 0, .None)
+}
+
+test "only the busiest 50 connections are listed" {
+    let s = desktop()
+    s.connect([connection(n, 10, .Some(n)) for n in 1..64u64])
+    s.press([.Select { key: key(10), total: false }])
+    let (shown, more, _) = s.listed()
+    assert shown.len() == 50 && shown[0] == 63 && shown[49] == 14 && more == 13
+}
+
+priv fn near(id: u64, pid: u32) -> vismon.network.Connection { vismon.network.Connection { local: true, ..connection(id, pid, .Some(900)) } }
+
+/// How many of a process's connections aren't shown, and what an empty list says.
+priv fn hidden(snap: vismon.collector.Snapshot, of: u64, shown: vismon.network.Traffic) -> str {
+    let l = listing(snap, [of], shown)
+    "${l.hidden} ${absent(l, shown)}"
+}
+
+test "the pane lists the kind of traffic shown, and counts the rest" {
+    let s = desktop()
+    s.connect([connection(1, 10, .Some(5)), near(2, 10), near(3, 11), near(4, 20), connection(5, 30, .Some(1))])
+    s.press([.Select { key: key(10), total: true }])
+    assert s.listed().0 == [1]
+    s.press([.Traffic { shown: .Local }])
+    assert s.listed().0 == [2, 3]
+    s.press([.Traffic { shown: .All }])
+    assert s.listed().0 == [2, 3, 1]
+    let snap = s.snap ?? return ()
+    let at = [snap.find(key(pid)) ?? 99 for pid in [10u32, 20, 5]]
+    assert hidden(snap, at[0], .External) == "1 1 local connection hidden" && hidden(snap, at[0], .Local) == "1 1 external connection hidden" && hidden(snap, at[0], .All).starts_with("0 ")
+    assert hidden(snap, at[1], .Local).starts_with("0 ") && hidden(snap, at[2], .External) == "0 No TCP connections"
+}
+
+test "the traffic shown is kept when the page changes" {
+    let s = desktop()
+    s.press([.Page { to: .Network }, .Traffic { shown: .Local }, .Page { to: .Disk }, .Page { to: .Network }])
+    assert s.choice.traffic is .Local && s.settings().traffic is .Local
 }

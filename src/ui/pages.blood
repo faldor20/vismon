@@ -24,13 +24,12 @@ fn columns(page: vismon.collector.Page) -> Vec<Column> {
         ]
         .Network => [
             Column { by: .Network, title: "Network", w: 66.0, about: "Down + Up, over the last 10 seconds." }
-            Column { by: .Down, title: "Down", w: 66.0, about: "Received over TCP connections that leave the machine, over the last 10 seconds." }
-            Column { by: .Up, title: "Up", w: 66.0, about: "Sent over TCP connections that leave the machine, over the last 10 seconds." }
+            Column { by: .Down, title: "Down", w: 66.0, about: "Received over TCP connections, over the last 10 seconds." }
+            Column { by: .Up, title: "Up", w: 66.0, about: "Sent over TCP connections, over the last 10 seconds." }
             Column { by: .TotalDown, title: "Total down", w: 72.0, about: "Since vismon started." }
             Column { by: .TotalUp, title: "Total up", w: 62.0, about: "Since vismon started." }
-            Column { by: .Local, title: "Local", w: 66.0, about: "Carried by connections that stay on this machine, both ways together, over the last 10 seconds." }
-            Column { by: .Connections, title: "Connections", w: 82.0, about: "Open TCP connections, local ones included." }
-            Column { by: .Latency, title: "Latency", w: 58.0, about: "Round-trip time, averaged over the connections that leave the machine by how much each carries." }
+            Column { by: .Connections, title: "Connections", w: 82.0, about: "Open TCP connections." }
+            Column { by: .Latency, title: "Latency", w: 58.0, about: "Round-trip time, averaged over connections by how much each carries." }
             Column { by: .Resent, title: "Resent", w: 54.0, about: "How much of what was sent in the last minute had to be sent again. Blank when nothing was." }
         ]
     }
@@ -42,6 +41,15 @@ fn headline(page: vismon.collector.Page) -> vismon.tree.Column { match page { .M
 /// The last column, whose cells are bars.
 struct Share { title: str, w: f32 }
 
+/// Which connections a column is about, for the status line.
+fn note(by: vismon.tree.Column, shown: vismon.network.Traffic) -> str {
+    match shown {
+        .External => "Only connections that leave the machine count."
+        .Local => "Only connections that stay on this machine count."
+        .All => if by is .Latency || by is .Resent { "Connections that stay on this machine are left out." } else { "Connections that stay on this machine count too." }
+    }
+}
+
 fn share_column(page: vismon.collector.Page) -> Share {
     match page {
         .Memory => Share { title: "Share of RAM", w: 200.0 }
@@ -51,7 +59,9 @@ fn share_column(page: vismon.collector.Page) -> Share {
 }
 
 /// What a row's cell says. Blank is unknown, and 0 none.
-fn cell(u: vismon.tree.Usage, by: vismon.tree.Column) -> str {
+fn cell(u: vismon.tree.Usage, by: vismon.tree.Column, shown: vismon.network.Traffic) -> str {
+    let net = u.carried(shown)
+    let partial = u.network is .Some(n) && n.partial
     match by {
         .Name => ""
         .Cpu => if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
@@ -66,15 +76,14 @@ fn cell(u: vismon.tree.Usage, by: vismon.tree.Column) -> str {
         .TotalRead => if u.disk is .Some(d) { vismon.format.about(vismon.format.amount(d.total_read), d.partial) } else { "" }
         .TotalWritten => if u.disk is .Some(d) { vismon.format.about(vismon.format.amount(d.total_written), d.partial) } else { "" }
         .Faults => if u.faults is .Some(x) { vismon.format.count(x) } else { "" }
-        .Network => if u.network is .Some(n) { traffic(n.rate(), n.partial) } else { "" }
-        .Down => if u.network is .Some(n) { traffic(n.down, n.partial) } else { "" }
-        .Up => if u.network is .Some(n) { traffic(n.up, n.partial) } else { "" }
-        .TotalDown => if u.network is .Some(n) { vismon.format.about(vismon.format.amount(n.total_down), n.partial) } else { "" }
-        .TotalUp => if u.network is .Some(n) { vismon.format.about(vismon.format.amount(n.total_up), n.partial) } else { "" }
-        .Local => if u.network is .Some(n) { traffic(n.local, n.partial) } else { "" }
-        .Connections => if u.network is .Some(n) && n.connections is .Some(c) { vismon.format.about("$c", n.partial) } else { "" }
-        .Latency => if u.network is .Some(n) { vismon.format.about(wait(n.quality.latency()), n.partial) } else { "" }
-        .Resent => if u.network is .Some(n) { vismon.format.about(resent(n.quality.resends()), n.partial) } else { "" }
+        .Network => if net is .Some(n) { traffic(n.rate(), partial) } else { "" }
+        .Down => if net is .Some(n) { traffic(n.down, partial) } else { "" }
+        .Up => if net is .Some(n) { traffic(n.up, partial) } else { "" }
+        .TotalDown => if net is .Some(n) { vismon.format.about(vismon.format.amount(n.total_down), partial) } else { "" }
+        .TotalUp => if net is .Some(n) { vismon.format.about(vismon.format.amount(n.total_up), partial) } else { "" }
+        .Connections => if net is .Some(n) && n.connections is .Some(c) { vismon.format.about("$c", partial) } else { "" }
+        .Latency => if net is .Some(n) { vismon.format.about(wait(n.quality.latency()), partial) } else { "" }
+        .Resent => if net is .Some(n) { vismon.format.about(resent(n.quality.resends()), partial) } else { "" }
     }
 }
 
@@ -87,7 +96,7 @@ priv fn resent(share: Option<f64>) -> str {
 priv fn traffic(x: Option<u64>, partial: bool) -> str { vismon.format.about(rate(x), partial) }
 
 /// A row's bar, with the parts of its figure side by side.
-fn share(page: vismon.collector.Page, u: vismon.tree.Usage, snap: vismon.collector.Snapshot, w: f32, i: Ink, mut v: ui.View<Msg>) {
+fn share(page: vismon.collector.Page, u: vismon.tree.Usage, shown: vismon.network.Traffic, snap: vismon.collector.Snapshot, w: f32, i: Ink, mut v: ui.View<Msg>) {
     match page {
         .Memory => {
             // On a scale where the full width is all the machine's RAM.
@@ -103,8 +112,8 @@ fn share(page: vismon.collector.Page, u: vismon.tree.Usage, snap: vismon.collect
             let _ = bars([((use.read ?? 0).to_f32() * scale, i.ram), ((use.write ?? 0).to_f32() * scale, i.gpu)], mut v)
         }
         .Network => {
-            let use = u.network ?? return ()
-            let scale = w / std.num.max((snap.network.down() ?? 0) + (snap.network.up() ?? 0), 1).to_f32()
+            let use = u.carried(shown) ?? return ()
+            let scale = w / std.num.max(snap.network.rate(shown) ?? 0, 1).to_f32()
             let _ = bars([((use.down ?? 0).to_f32() * scale, i.ram), ((use.up ?? 0).to_f32() * scale, i.gpu)], mut v)
         }
     }
@@ -121,18 +130,20 @@ priv fn bars(parts: Vec<(f32, ui.Color)>, mut v: ui.View<Msg>) -> f32 {
 }
 
 /// What the status line says about a row.
-fn describe(page: vismon.collector.Page, row: vismon.tree.Row, snap: vismon.collector.Snapshot) -> str {
+fn describe(page: vismon.collector.Page, row: vismon.tree.Row, shown: vismon.network.Traffic, snap: vismon.collector.Snapshot) -> str {
     let p = snap.processes[row.process]
     let u = row.usage
     let of = match page {
         .Memory => "   ${vismon.format.percent(100.0 * u.in_ram().to_f64() / snap.system.total.to_f64())} of RAM"
         .Disk => share_of(if u.disk is .Some(d) { d.rate() } else { .None }, (snap.disk.read() ?? 0) + (snap.disk.write() ?? 0), "what the drives did")
-        .Network => share_of(if u.network is .Some(n) { n.rate() } else { .None }, (snap.network.down() ?? 0) + (snap.network.up() ?? 0), "what the machine sent and received")
+        .Network => share_of(if u.carried(shown) is .Some(n) { n.rate() } else { .None }, snap.network.rate(shown) ?? 0, match shown {
+            .External => "what the machine sent and received", .Local => "the local traffic", .All => "all traffic"
+        })
     }
     let note = match page {
         .Memory => if u.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
         .Disk => if u.disk is .Some(d) && d.partial { "   ~ part of this is a whole unit's, as its processes can't be read" } else if u.disk.is_none() { "   can't be read" } else { "" }
-        .Network => if u.network is .Some(n) && n.partial { "   ~ part of this is a whole unit's or container's, as its own connections can't be read" } else if u.network.is_none() { "   its connections can't be read" } else { "" }
+        .Network => if u.network is .Some(n) && n.of(shown).is_none() { "   a container's traffic all counts as external" } else if u.network is .Some(n) && n.partial { "   ~ part of this is a whole unit's or container's, as its own connections can't be read" } else if u.network.is_none() { "   its connections can't be read" } else { "" }
     }
     let origin = vismon.tree.origin(snap, row.process)
     let from = if origin.is_empty() { "" } else { "   from $origin" }
@@ -360,7 +371,7 @@ priv fn figure(key: str, name: str, value: str, more: str, color: Option<ui.Colo
 priv struct Graph { name: str, steps: Vec<vismon.history.Step> }
 
 /// Both ways together.
-priv fn throughput(x: vismon.history.Step) -> f64 { ((x.rates.read ?? 0) + (x.rates.write ?? 0) + (x.rates.down ?? 0) + (x.rates.up ?? 0)).to_f64() }
+priv fn throughput(x: vismon.history.Step) -> f64 { ((x.rates.read ?? 0) + (x.rates.write ?? 0) + (x.rates.external.down ?? 0) + (x.rates.external.up ?? 0)).to_f64() }
 
 priv fn peak(what: str, graphs: Vec<Graph>) -> str {
     let top = 0.0
@@ -387,7 +398,7 @@ priv fn meters(graphs: Vec<Graph>, now: u64, st: Styles, mut v: ui.View<Msg>) {
                     let span = vismon.history.LOAD_SPAN
                     let axes = Axes { since: now.to_i64() - span.to_i64(), span, top: rate_ceiling(largest(all)), width: LOAD_W - named, height }
                     area(axes, steps, all, st.ink.gpu, mut v)
-                    area(axes, steps, [((x.rates.read ?? 0) + (x.rates.down ?? 0)).to_f64() for x in steps], st.ink.ram, mut v)
+                    area(axes, steps, [((x.rates.read ?? 0) + (x.rates.external.down ?? 0)).to_f64() for x in steps], st.ink.ram, mut v)
                 }
             }
         }

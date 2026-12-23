@@ -524,7 +524,7 @@ priv fn look(mut c: Collector) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Cl
     std.sys.Clock.Test.advance(std.time.millis(2000))
     let mine = find(s, 10).network ?? vismon.network.Use {}
     let other = find(s, 11).network ?? vismon.network.Use {}
-    (mine.total_down, mine.connections ?? 99, other.connections ?? 99)
+    (mine.external.total_down, mine.external.connections ?? 99, other.external.connections ?? 99)
 }
 
 test "network use is read on every tick of its page, and with the rescans otherwise" {
@@ -535,12 +535,12 @@ test "network use is read on every tick of its page, and with the rescans otherw
         put("/connections", "5 0 0")?
         let c = Collector.open(.None)
         let first = tick(mut c)
-        assert first.network.since.is_none() && first.connections.is_empty() && c.read_at(.Network) == .Some(first.at)
+        assert first.network.since.is_none() && first.connections.len() == 1 && c.read_at(.Network) == .Some(first.at)
         std.sys.Clock.Test.advance(std.time.millis(2000))
         put("/connections", "5 0 4000")?
         let quiet = tick(mut c)
-        assert quiet.network.since.is_none() && find(quiet, 10).network is .Some(q) && q.total_down == 0
+        assert quiet.network.since.is_none() && find(quiet, 10).network is .Some(q) && q.external.total_down == 0
         let opened = c.tick(Focus { page: .Network }, std.time.millis(1000))
-        assert opened.network.since == .Some(first.at) && opened.connections.len() == 1 && find(opened, 10).network is .Some(o) && o.down == .Some(2000)
+        assert opened.network.since == .Some(first.at) && opened.connections.len() == 1 && find(opened, 10).network is .Some(o) && o.external.down == .Some(2000)
     }
 }

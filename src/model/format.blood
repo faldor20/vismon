@@ -33,10 +33,10 @@ pub fn amount(bytes: u64) -> str {
 /// Bytes a second.
 pub fn rate(bytes: u64) -> str { if bytes == 0 { "0" } else { "${amount(bytes)}/s" } }
 
-/// Marks a figure with `~` when `partial`, unless it's none or unknown.
-pub fn about(text: str, partial: bool) -> str { if partial && text != "0" && !text.is_empty() { "~$text" } else { text.clone() } }
+/// Marks a figure with `~` when `partial`, unless it's none, unknown, or too small for that to matter.
+pub fn about(text: str, partial: bool) -> str { if partial && text != "0" && !text.is_empty() && !text.starts_with("<") { "~$text" } else { text.clone() } }
 
-pub fn millis(ms: f64) -> str { if ms < 9.95 { "${std.text.fmt_f64_fixed(ms, 1)} ms" } else { "${std.text.fmt_f64_fixed(ms, 0)} ms" } }
+pub fn millis(ms: f64) -> str { if ms > 0.0 && ms < 0.05 { "<0.1 ms" } else if ms < 9.95 { "${std.text.fmt_f64_fixed(ms, 1)} ms" } else { "${std.text.fmt_f64_fixed(ms, 0)} ms" } }
 
 pub fn percent(x: f64) -> str {
     if x > 0.0 && x < 0.95 { return "${std.text.fmt_f64_fixed(x, 1)}%" }

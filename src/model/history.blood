@@ -25,9 +25,15 @@ pub struct Step {
 pub struct Rates {
     pub read: Option<u64> = .None
     pub write: Option<u64> = .None
-    pub down: Option<u64> = .None
-    pub up: Option<u64> = .None
+    pub external: Ways = Ways {}
+    pub local: Ways = Ways {}
+    pub all: Ways = Ways {}
 }
+
+@derive(Copy)
+pub struct Ways { pub down: Option<u64> = .None, pub up: Option<u64> = .None }
+
+pub fn Rates.of(r: Rates, traffic: vismon.network.Traffic) -> Ways { match traffic { .External => r.external, .Local => r.local, .All => r.all } }
 
 const SECOND: u64 = 1_000_000_000
 const MILLISECOND: u64 = 1_000_000
@@ -61,9 +67,11 @@ priv fn Ring.set<T: std.Copy>(mut r: Ring<T>, n: u64, move x: T) { r.items[(n - 
 priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32, rates: Packed = Packed {} }
 
 @derive(Copy)
-priv struct Packed { read: u32 = NO_RATE, write: u32 = NO_RATE, down: u32 = NO_RATE, up: u32 = NO_RATE }
+priv struct Packed { read: u32 = NO_RATE, write: u32 = NO_RATE, external: Pair = Pair {}, local: Pair = Pair {} }
 
-priv fn Packed.unpack(p: Packed) -> Rates { Rates { read: unpack_rate(p.read), write: unpack_rate(p.write), down: unpack_rate(p.down), up: unpack_rate(p.up) } }
+priv fn Packed.unpack(p: Packed, all: Pair) -> Rates {
+    Rates { read: unpack_rate(p.read), write: unpack_rate(p.write), external: p.external.unpack(), local: p.local.unpack(), all: all.unpack() }
+}
 
 const NO_GPU: u32 = std.u32.MAX
 const NO_CPU: u32 = std.u32.MAX
@@ -74,9 +82,16 @@ const NO_RATE: u32 = std.u32.MAX
 priv fn pack_rate(bytes: Option<u64>) -> u32 { if bytes is .Some(n) { narrow((n + 15) / 16) } else { NO_RATE } }
 priv fn unpack_rate(packed: u32) -> Option<u64> { if packed == NO_RATE { .None } else { .Some(packed.to_u64() * 16) } }
 
-/// What a drive or an interface carried each way in one tick.
+/// What was carried each way in one tick.
 @derive(Copy)
-priv struct Pair { into: u32, out: u32 }
+priv struct Pair { into: u32 = NO_RATE, out: u32 = NO_RATE }
+
+priv fn Pair.unpack(p: Pair) -> Ways { Ways { down: unpack_rate(p.into), up: unpack_rate(p.out) } }
+
+priv fn Pair.plus(a: Pair, b: Pair) -> Pair { Pair { into: both(a.into, b.into), out: both(a.out, b.out) } }
+
+/// A container's local traffic isn't known, and doesn't make all of its traffic unknown.
+priv fn both(a: u32, b: u32) -> u32 { if a == NO_RATE { b } else if b == NO_RATE { a } else { narrow(a.to_u64() + b.to_u64()) } }
 
 priv fn pack(u: vismon.tree.Usage) -> Sample {
     Sample {
@@ -99,9 +114,10 @@ priv fn unpack(s: Sample) -> vismon.tree.Usage {
     }
 }
 
-/// `usage` is the average.
+/// `usage` is the average. External and local traffic peak at different times, so the peak of both
+/// together isn't the sum of theirs.
 @derive(Copy)
-priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u32, peak_rates: Packed }
+priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u32, peak_rates: Packed, peak_all: Pair }
 
 priv struct Series { ticks: Ring<Sample>, minutes: Ring<Minute> }
 
@@ -185,8 +201,12 @@ priv fn put_disk(use: Option<vismon.disk.Use>, mut r: Packed) {
 }
 
 priv fn put_network(use: Option<vismon.network.Use>, mut r: Packed) {
-    if use is .Some(n) { r.down = pack_rate(n.down_now); r.up = pack_rate(n.up_now) }
+    let n = use ?? return ()
+    r.external = pack_pair(n.external)
+    r.local = if n.local is .Some(l) { pack_pair(l) } else { Pair {} }
 }
+
+priv fn pack_pair(c: vismon.network.Carried) -> Pair { Pair { into: pack_rate(c.down_now), out: pack_rate(c.up_now) } }
 
 /// Changes the rates of every tick that ended after `since`. Processes aren't read on every tick, and
 /// a reading covers the ones since the last.
@@ -203,7 +223,7 @@ priv fn History.fill(h: History, mut s: Series, since: u64, change: |mut Packed|
 priv fn meter(mut rings: Map<str, Ring<Pair>>, tick: u64, now: Vec<(str, Pair)>) {
     for x in now { if !rings.contains(x.0) { rings.insert(x.0.clone(), ring(tick, TICKS)) } }
     rings.for_each_mut { name, mut r =>
-        let pair = Pair { into: NO_RATE, out: NO_RATE }
+        let pair = Pair {}
         for x in now { if x.0 == name { pair = x.1 } }
         r.push(pair)
     }
@@ -240,8 +260,9 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
     let peak_cpu: u32 = 0
     let read = Mean {}
     let write = Mean {}
-    let down = Mean {}
-    let up = Mean {}
+    let external = Means {}
+    let local = Means {}
+    let all_traffic = Means {}
     for n in h.minute_from..h.ticks.next {
         let x = s.ticks.at(n) ?? continue
         let ms = std.num.max(h.lasted(n) / MILLISECOND, 1)
@@ -254,17 +275,18 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
         peak_in_ram = std.num.max(peak_in_ram, unpack(x).in_ram())
         read.add(x.rates.read, ms)
         write.add(x.rates.write, ms)
-        down.add(x.rates.down, ms)
-        up.add(x.rates.up, ms)
+        external.add(x.rates.external, ms)
+        local.add(x.rates.local, ms)
+        all_traffic.add(x.rates.external.plus(x.rates.local), ms)
     }
     if all == 0 { return .None }
     let usage = Sample {
         ram: (ram / all).to_u32(), zswap: (zswap / all).to_u32(), swap: (swap / all).to_u32()
         gpu: if gpu_for == 0 { NO_GPU } else { (gpu / gpu_for).to_u32() }
         cpu: if cpu_for == 0 { NO_CPU } else { ((cpu + cpu_for / 2) / cpu_for).to_u32() }
-        rates: Packed { read: read.average(), write: write.average(), down: down.average(), up: up.average() }
+        rates: Packed { read: read.average(), write: write.average(), external: external.average(), local: local.average() }
     }
-    .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu, peak_rates: Packed { read: read.top(), write: write.top(), down: down.top(), up: up.top() } })
+    .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu, peak_all: all_traffic.top(), peak_rates: Packed { read: read.top(), write: write.top(), external: external.top(), local: local.top() } })
 }
 
 /// Packed rates averaged by time, over the time they are known for.
@@ -280,6 +302,14 @@ priv fn Mean.add(mut m: Mean, rate: u32, ms: u64) {
 
 priv fn Mean.average(m: Mean) -> u32 { if m.ms == 0 { NO_RATE } else { ((m.sum + m.ms - 1) / m.ms).to_u32() } }
 priv fn Mean.top(m: Mean) -> u32 { if m.ms == 0 { NO_RATE } else { m.most } }
+
+/// Both ways of one kind of traffic.
+@derive(Copy)
+priv struct Means { into: Mean = Mean {}, out: Mean = Mean {} }
+
+priv fn Means.add(mut m: Means, rates: Pair, ms: u64) { m.into.add(rates.into, ms); m.out.add(rates.out, ms) }
+priv fn Means.average(m: Means) -> Pair { Pair { into: m.into.average(), out: m.out.average() } }
+priv fn Means.top(m: Means) -> Pair { Pair { into: m.into.top(), out: m.out.top() } }
 
 /// How long before the end of tick `n` the one before it ended.
 priv fn History.lasted(h: History, n: u64) -> u64 {
@@ -316,7 +346,7 @@ pub fn History.steps(h: History, key: vismon.collector.Key, total: bool, range: 
         let to = h.ticks.at(n) ?? continue
         let x = t.tick(n, total) ?? continue
         let usage = unpack(x)
-        let rates = x.rates.unpack()
+        let rates = x.rates.unpack(x.rates.external.plus(x.rates.local))
         if to > since { out.push(Step { from: to - h.lasted(n), to, usage, peak_cpu: usage.cpu ?? 0.0, peak_in_ram: usage.in_ram(), rates, peak_rates: rates }) }
     }
     move out
@@ -344,7 +374,7 @@ pub fn History.drive(h: History, name: str) -> Vec<Step> {
 
 /// What the interface called `name` received and sent over the last 5 minutes, oldest first.
 pub fn History.link(h: History, name: str) -> Vec<Step> {
-    [Step { rates: Rates { down: x.rates.read, up: x.rates.write }, ..x } for x in h.metered(h.links.get_view(name) ?? return [])]
+    [Step { rates: Rates { external: Ways { down: x.rates.read, up: x.rates.write } }, ..x } for x in h.metered(h.links.get_view(name) ?? return [])]
 }
 
 /// The steps of a pair of rates, in `read` and `write`.
@@ -361,5 +391,5 @@ priv fn History.metered(h: History, r: Ring<Pair>) -> Vec<Step> {
 }
 
 priv fn step(m: Minute, from: u64, to: u64) -> Step {
-    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 1000.0, peak_in_ram: m.peak_in_ram.to_u64(), rates: m.usage.rates.unpack(), peak_rates: m.peak_rates.unpack() }
+    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 1000.0, peak_in_ram: m.peak_in_ram.to_u64(), rates: m.usage.rates.unpack(m.usage.rates.external.plus(m.usage.rates.local)), peak_rates: m.peak_rates.unpack(m.peak_all) }
 }

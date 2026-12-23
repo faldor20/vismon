@@ -31,27 +31,40 @@ fn Selected.refresh(mut d: Selected, snap: vismon.collector.Snapshot) {
 
 const PLOT_H: f32 = 96.0
 const GUTTER: f32 = 46.0
+/// The graphs' size where the list of connections is beside them.
+const NARROW: f32 = 320.0
+const LOW: f32 = 42.0
 
-fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v: ui.View<Msg>) {
+/// Draws the pane, and returns an explanation of the connection under the pointer.
+fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v: ui.View<Msg>) -> str {
     let rule = v.style(ui.Style { bg: .Some(st.ink.t.border) })
     v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
     titlebar(d, s, st, mut v)
     let steps = s.history.steps(d.key, d.total, s.range)
+    let shown = s.choice.traffic
+    let hint = ""
     match s.page {
         .Memory => memory_graphs(steps, s, ram_total, st, mut v)
         .Disk => rate_graphs([
             Flow { name: "Read", color: st.ink.ram, now: [x.rates.read for x in steps], peak: [x.peak_rates.read for x in steps] }
             Flow { name: "Write", color: st.ink.gpu, now: [x.rates.write for x in steps], peak: [x.peak_rates.write for x in steps] }
         ], steps, s, st, mut v)
-        .Network => rate_graphs([
-            Flow { name: "Down", color: st.ink.ram, now: [x.rates.down for x in steps], peak: [x.peak_rates.down for x in steps] }
-            Flow { name: "Up", color: st.ink.gpu, now: [x.rates.up for x in steps], peak: [x.peak_rates.up for x in steps] }
-        ], steps, s, st, mut v)
+        .Network => v.row("network", ui.Box { gap: 2.0 * GAP }) { mut v =>
+            let width = v.width() - 2.0 * PAD - 2.0 * GAP
+            v.col("graphs", ui.Box { w: .Fixed(NARROW), gap: 6.0 }) { mut v =>
+                stacked_graphs([
+                    Flow { name: "Down", color: st.ink.ram, now: [x.rates.of(shown).down for x in steps], peak: [x.peak_rates.of(shown).down for x in steps] }
+                    Flow { name: "Up", color: st.ink.gpu, now: [x.rates.of(shown).up for x in steps], peak: [x.peak_rates.of(shown).up for x in steps] }
+                ], steps, s, st, mut v)
+            }
+            hint = connections(d, s, width - NARROW, st, mut v)
+        }
     }
     v.col("about", ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("facts", facts(d, s.page, uptime), .Fill, .Fixed(18.0), st.muted)
         v.text_box("command", d.process.command, .Fill, .Fixed(18.0), st.muted)
     }
+    move hint
 }
 
 /// The time the graphs show, and where in it the crosshair is, in nanoseconds from its start.
@@ -132,11 +145,28 @@ priv struct Flow { name: str, color: ui.Color, now: Vec<Option<u64>>, peak: Vec<
 priv fn rate_graphs(flows: Vec<Flow>, steps: Vec<vismon.history.Step>, s: State, st: Styles, mut v: ui.View<Msg>) {
     let width = (v.width() - 2.0 * PAD - 2.0 * GAP) / 2.0
     v.row("graphs", ui.Box { gap: 2.0 * GAP }) { mut v =>
-        for n in 0..flows.len() { v.col_ix(n, ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v => rate_graph(flows[n], steps, width, n + 1 == flows.len(), s, st, mut v) } }
+        for n in 0..flows.len() {
+            v.col_ix(n, ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
+                rate_graph(flows[n], steps, Room { width, height: PLOT_H, timed: n + 1 == flows.len(), foot: true }, s, st, mut v)
+            }
+        }
     }
 }
 
-priv fn rate_graph(w: Flow, all: Vec<vismon.history.Step>, width: f32, timed: bool, s: State, st: Styles, mut v: ui.View<Msg>) {
+/// Lower graphs, one above the other with one time axis.
+priv fn stacked_graphs(flows: Vec<Flow>, steps: Vec<vismon.history.Step>, s: State, st: Styles, mut v: ui.View<Msg>) {
+    for n in 0..flows.len() {
+        v.col_ix(n, ui.Box { w: .Fixed(NARROW), gap: 4.0 }) { mut v =>
+            rate_graph(flows[n], steps, Room { width: NARROW, height: LOW, timed: n == 0, foot: n + 1 == flows.len() }, s, st, mut v)
+        }
+    }
+}
+
+/// The space for a graph, whether it says when its reading is of, and whether the times are under it.
+@derive(Copy)
+priv struct Room { width: f32, height: f32, timed: bool, foot: bool }
+
+priv fn rate_graph(w: Flow, all: Vec<vismon.history.Step>, room: Room, s: State, st: Styles, mut v: ui.View<Msg>) {
     let f = frame(s)
     // Steps it isn't known for are left out, which leaves a gap.
     let known = [n for n in 0..all.len() if w.now[n].is_some()]
@@ -144,20 +174,23 @@ priv fn rate_graph(w: Flow, all: Vec<vismon.history.Step>, width: f32, timed: bo
     let tops: Vec<f64> = [(w.now[n] ?? 0).to_f64() for n in known]
     let peaks: Vec<f64> = [(w.peak[n] ?? 0).to_f64() for n in known]
     let read = read_step(steps, f, s)
+    let averaged = s.range is .SixHours
+    let peak: Option<str> = if !averaged { .None } else if read is .Some(n) { .Some(vismon.format.rate(peaks[n].to_u64())) } else { .Some("") }
+    // Under a low graph there may be no line for it.
+    let low = room.height < PLOT_H
     v.row("read", ui.Box { gap: 14.0, align: .Center }) { mut v =>
         v.row("now", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
             swatch(w.color, mut v)
             v.text("text", "${w.name}  ${if read is .Some(n) { vismon.format.rate(tops[n].to_u64()) } else { "" }}", st.plain)
         }
+        if low && peak is .Some(x) { reading("peak", "Peak", x, st.ink.peak, false, .Fixed(100.0), st, mut v) }
         v.spacer("gap", .Fill, .Hug)
-        if timed { v.text("when", when(f, s), st.muted) }
+        if room.timed { v.text("when", when(f, s), st.muted) }
     }
-    let averaged = s.range is .SixHours
     let top = rate_ceiling(largest(peaks))
     let bands: Vec<Band> = [Band { color: w.color, tops: move tops }]
-    let peak: Option<str> = if !averaged { .None } else if read is .Some(n) { .Some(vismon.format.rate(peaks[n].to_u64())) } else { .Some("") }
     if averaged { bands.insert(0, Band { color: st.ink.peak, tops: move peaks }) ?? () }
-    let g = Plot { axes: Axes { since: f.since, span: f.span, top, width: width - GUTTER, height: PLOT_H }, labels: (vismon.format.amount(top.to_u64()), vismon.format.amount((top / 2.0).to_u64())), peak }
+    let g = Plot { axes: Axes { since: f.since, span: f.span, top, width: room.width - GUTTER, height: room.height }, labels: (vismon.format.amount(top.to_u64()), vismon.format.amount((top / 2.0).to_u64())), peak: if low { .None } else { move peak }, foot: room.foot }
     plot(g, steps, bands, .None, s, st, mut v)
 }
 
@@ -235,7 +268,6 @@ priv fn facts(d: Selected, page: vismon.collector.Page, uptime: u64) -> str {
     let out: Vec<str> = []
     if page is .Disk { disk_facts(d, mut out) }
     if page is .Network && p.network is .Some(use) && use.partial { out.push("these are its whole unit's or container's figures") }
-    if page is .Network && p.network.is_none() { out.push("its connections can't be read") }
     out.push("started ${vismon.format.duration(d.key.age(uptime))} ago")
     if !d.origin.is_empty() { out.push("from ${d.origin}") }
     if !d.parent.is_empty() { out.push("parent ${d.parent}") }
@@ -264,8 +296,8 @@ priv struct Band { color: ui.Color, tops: Vec<f64> }
 @derive(Copy)
 struct Axes { since: i64, span: u64, top: f64, width: f32, height: f32 }
 
-/// `peak` is its reading, when the bands start with one.
-priv struct Plot { axes: Axes, labels: (str, str), peak: Option<str> }
+/// `peak` is its reading, when the bands start with one. `foot` is whether the times are under it.
+priv struct Plot { axes: Axes, labels: (str, str), peak: Option<str>, foot: bool = true }
 
 /// Draws `bands` from the baseline up, each over the one before it, so a stack is given as running
 /// totals with the tallest first. Values are drawn as steps, not joined by slopes, so a graph shows
@@ -273,27 +305,30 @@ priv struct Plot { axes: Axes, labels: (str, str), peak: Option<str> }
 priv fn plot(g: Plot, steps: Vec<vismon.history.Step>, bands: Vec<Band>, line: Option<Band>, s: State, st: Styles, mut v: ui.View<Msg>) {
     let i = st.ink
     let clip = v.style(ui.Style { clip_children: true })
-    v.row("plot", ui.Box { h: .Fixed(PLOT_H + 1.0) }) { mut v =>
+    let tall = g.axes.height
+    v.row("plot", ui.Box { h: .Fixed(tall + 1.0) }) { mut v =>
         v.col("axis", ui.Box { w: .Fixed(GUTTER) }) { mut v =>
             v.text_box("top", g.labels.0, .Fixed(GUTTER - 8.0), .Fixed(16.0), st.num_faint)
-            v.spacer("gap", .Hug, .Fixed(PLOT_H / 2.0 - 23.0))
-            v.text_box("half", g.labels.1, .Fixed(GUTTER - 8.0), .Hug, st.num_faint)
+            if tall >= PLOT_H {
+                v.spacer("gap", .Hug, .Fixed(tall / 2.0 - 23.0))
+                v.text_box("half", g.labels.1, .Fixed(GUTTER - 8.0), .Hug, st.num_faint)
+            }
         }
-        v.col("area", ui.Box { w: .Fixed(g.axes.width), h: .Fixed(PLOT_H + 1.0), style: clip }) { mut v =>
-            for n in 0..3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, PLOT_H * n.to_f32() / 2.0, g.axes.width, 1.0), fill: i.track }) }
+        v.col("area", ui.Box { w: .Fixed(g.axes.width), h: .Fixed(tall + 1.0), style: clip }) { mut v =>
+            for n in 0..3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, tall * n.to_f32() / 2.0, g.axes.width, 1.0), fill: i.track }) }
             for b in bands {
                 for r in runs(g.axes, steps, b.tops) {
                     // The overlap hides the seam between two edges that share a pixel.
-                    if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, PLOT_H - r.h, r.w + 0.7, r.h), fill: b.color }) }
+                    if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, tall - r.h, r.w + 0.7, r.h), fill: b.color }) }
                 }
             }
             if line is .Some(b) && largest(b.tops) > 0.0 {
                 let across = runs(g.axes, steps, b.tops)
                 // An outline first, as the line can cross an area of its own colour.
-                trace(across, 4.0, i.t.bg, mut v)
-                trace(across, 2.0, b.color, mut v)
+                trace(across, tall, 4.0, i.t.bg, mut v)
+                trace(across, tall, 2.0, b.color, mut v)
             }
-            if s.cross is .Some(x) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x * g.axes.width, g.axes.width - 1.0), 0.0, 1.0, PLOT_H), fill: i.t.text }) }
+            if s.cross is .Some(x) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x * g.axes.width, g.axes.width - 1.0), 0.0, 1.0, tall), fill: i.t.text }) }
         }
         v.on_input { move e => match e.kind {
             .Move => .Send(.Cross { at: .Some(std.num.max(0.0, std.num.min(e.x / g.axes.width, 1.0))) })
@@ -301,6 +336,7 @@ priv fn plot(g: Plot, steps: Vec<vismon.history.Step>, bands: Vec<Band>, line: O
             _ => .Pass
         } }
     }
+    if !g.foot { return () }
     v.row("times", ui.Box { align: .Center }) { mut v =>
         v.spacer("gutter", .Fixed(GUTTER), .Hug)
         v.text_box("from", "${vismon.format.duration(g.axes.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
@@ -311,14 +347,14 @@ priv fn plot(g: Plot, steps: Vec<vismon.history.Step>, bands: Vec<Band>, line: O
     }
 }
 
-/// Draws a line `thick` wide along the tops of `across`, joining neighbours with uprights.
-priv fn trace(across: Vec<ui.Rect>, thick: f32, color: ui.Color, mut v: ui.View<Msg>) {
+/// Draws a line `thick` wide along the tops of `across`, `tall` above the baseline at most, joining neighbours with uprights.
+priv fn trace(across: Vec<ui.Rect>, tall: f32, thick: f32, color: ui.Color, mut v: ui.View<Msg>) {
     for n in 0..across.len() {
         let r = across[n]
-        let y = PLOT_H - r.h - thick / 2.0
+        let y = tall - r.h - thick / 2.0
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, y, r.w + 0.7, thick), fill: color })
         if n == 0 || r.x - across[n - 1].right() > 0.1 { continue }
-        let from = PLOT_H - across[n - 1].h - thick / 2.0
+        let from = tall - across[n - 1].h - thick / 2.0
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x - thick / 2.0, std.num.min(y, from), thick, (y - from).abs() + thick), fill: color })
     }
 }

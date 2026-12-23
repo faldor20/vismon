@@ -6,7 +6,7 @@ namespace vismon.tree
 pub enum Column {
     Name, Cpu, InRam, Ram, Gpu, Zswap, Swap
     Disk, Read, Write, TotalRead, TotalWritten, Faults
-    Network, Down, Up, TotalDown, TotalUp, Local, Connections, Latency, Resent
+    Network, Down, Up, TotalDown, TotalUp, Connections, Latency, Resent
 }
 
 /// `App` gives every app its own top-level row. `Parent` is the plain process tree, and `None` a
@@ -21,6 +21,7 @@ pub struct Choice {
     pub sort: Column = .InRam
     /// The figure to give for hidden descendants.
     pub headline: Column = .InRam
+    pub traffic: vismon.network.Traffic = .External
     pub descending: bool = true
     pub filter: str = ""
     pub expanded: Set<vismon.collector.Key> = Set.new()
@@ -43,6 +44,9 @@ pub struct Usage {
     pub disk: Option<vismon.disk.Use> = .None
     pub network: Option<vismon.network.Use> = .None
 }
+
+/// Nothing when no process in the sum lets it be told.
+pub fn Usage.carried(u: Usage, traffic: vismon.network.Traffic) -> Option<vismon.network.Carried> { if u.network is .Some(n) { n.of(traffic) } else { .None } }
 
 pub fn Usage.in_ram(u: Usage) -> u64 { u.ram + (u.gpu ?? 0) + u.zswap }
 
@@ -159,7 +163,7 @@ pub fn Forest.rows(f: Forest, procs: Vec<vismon.collector.Process>, choice: Choi
             key, process: i, depth, branch
             usage: shown(n, choice.rollup)
             below: n.below
-            hidden: if !choice.rollup && branch is .Closed { .Some(((n.total.value(choice.headline) ?? 0.0) - (n.own.value(choice.headline) ?? 0.0)).to_u64()) } else { .None }
+            hidden: if !choice.rollup && branch is .Closed { .Some(((n.total.value(choice.headline, choice.traffic) ?? 0.0) - (n.own.value(choice.headline, choice.traffic) ?? 0.0)).to_u64()) } else { .None }
             is_self: false
             dimmed: !matched[i]
         }
@@ -176,7 +180,7 @@ pub fn Forest.rows(f: Forest, procs: Vec<vismon.collector.Process>, choice: Choi
 /// Pushes siblings so that they pop in the order they're shown: the one they had, then by the
 /// chosen column, then by PID.
 priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<vismon.collector.Process>, choice: Choice, mut order: Order, mut stack: Vec<(u64, u64)>) {
-    let sorted = [Sibling { process: i, rank: order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, figure: shown(f.nodes[i], choice.rollup).value(choice.sort) } for i in siblings]
+    let sorted = [Sibling { process: i, rank: order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, figure: shown(f.nodes[i], choice.rollup).value(choice.sort, choice.traffic) } for i in siblings]
     sorted.sort_by { x, y =>
         let p = procs[x.process]
         let q = procs[y.process]
@@ -291,7 +295,8 @@ priv fn matches(p: vismon.collector.Process, needle: str) -> bool {
 priv fn shown(n: Node, rollup: bool) -> Usage { if rollup { n.total } else { n.own } }
 
 /// A column's figure, as a number that sorts.
-priv fn Usage.value(u: Usage, by: Column) -> Option<f64> {
+priv fn Usage.value(u: Usage, by: Column, traffic: vismon.network.Traffic) -> Option<f64> {
+    let net = u.carried(traffic)
     match by {
         .Cpu => u.cpu
         .Faults => u.faults
@@ -305,15 +310,14 @@ priv fn Usage.value(u: Usage, by: Column) -> Option<f64> {
         .Write => known(u.disk) { d => d.write }
         .TotalRead => known(u.disk) { d => .Some(d.total_read) }
         .TotalWritten => known(u.disk) { d => .Some(d.total_written) }
-        .Network => known(u.network) { n => n.rate() }
-        .Down => known(u.network) { n => n.down }
-        .Up => known(u.network) { n => n.up }
-        .TotalDown => known(u.network) { n => .Some(n.total_down) }
-        .TotalUp => known(u.network) { n => .Some(n.total_up) }
-        .Local => known(u.network) { n => n.local }
-        .Connections => known(u.network) { n => n.connections }
-        .Latency => if u.network is .Some(n) { n.quality.latency() } else { .None }
-        .Resent => if u.network is .Some(n) { n.quality.resends() } else { .None }
+        .Network => known(net) { n => n.rate() }
+        .Down => known(net) { n => n.down }
+        .Up => known(net) { n => n.up }
+        .TotalDown => known(net) { n => .Some(n.total_down) }
+        .TotalUp => known(net) { n => .Some(n.total_up) }
+        .Connections => known(net) { n => n.connections }
+        .Latency => if net is .Some(n) { n.quality.latency() } else { .None }
+        .Resent => if net is .Some(n) { n.quality.resends() } else { .None }
     }
 }
 

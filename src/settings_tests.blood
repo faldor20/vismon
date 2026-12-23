@@ -4,7 +4,7 @@ test "settings survive a round trip" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
         assert load() == Settings {}
-        let s = Settings { group: .None, rollup: false, sort: .Swap, hidden: [.Gpu, .Cpu], refresh: 5, theme: .Light, compositor: "Xorg" }
+        let s = Settings { group: .None, rollup: false, sort: .Swap, hidden: [.Gpu, .Cpu], refresh: 5, traffic: .All, theme: .Light, compositor: "Xorg" }
         s.save()?
         assert std.sys.Fs.exists("/cfg/vismon/config.json")?
         assert load() == s
@@ -50,6 +50,17 @@ test "a file from before there were pages keeps its layout, for Memory" {
         std.sys.Fs.write("/cfg/vismon/config.json", std.bytes.of_str("{\"group\":\"Parent\",\"rollup\":false,\"sort\":\"Swap\",\"descending\":false,\"hidden\":[\"Gpu\"],\"refresh\":5,\"theme\":\"Light\",\"compositor\":\"\"}"))?
         let set = load()
         assert set == Settings { group: .Parent, rollup: false, sort: .Swap, descending: false, hidden: [.Gpu], refresh: 5, theme: .Light }
-        assert set.page is .Memory && set.disk.sort is .Disk && set.network.sort is .Network
+        assert set.page is .Memory && set.traffic is .External && set.disk.sort is .Disk && set.network.sort is .Network
+    }
+}
+
+test "traffic of an unknown kind is external, and the other settings are kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg/vismon")?
+        for (value, kind) in [("\"Local\"", vismon.network.Traffic.Local), ("\"All\"", .All), ("\"Tunnels\"", .External), ("7", .External), ("null", .External), ("{\"a\": [1]}", .External)] {
+            std.sys.Fs.write("/cfg/vismon/config.json", std.bytes.of_str("{\"traffic\": $value, \"refresh\": 5}"))?
+            assert load() == Settings { traffic: kind, refresh: 5 }
+        }
     }
 }

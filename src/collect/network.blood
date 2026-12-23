@@ -24,7 +24,10 @@ pub struct Machine {
     pub minute: Option<Minute> = .None
     /// Of all connections that leave the machine.
     pub quality: Quality = Quality {}
-    /// When processes were read before, if they were read this tick: what `Use.down_now` covers.
+    /// Bytes a second between programs on this machine, as each of them received and sent it.
+    pub local_down: Option<u64> = .None
+    pub local_up: Option<u64> = .None
+    /// When processes were read before, if they were read this tick: what `Carried.down_now` covers.
     pub since: Option<u64> = .None
 }
 
@@ -41,6 +44,15 @@ pub fn Purpose.all(p: Purpose) -> u64 { p.apps + p.containers + p.untraced }
 /// All interfaces together.
 pub fn Machine.down(m: Machine) -> Option<u64> { sum([l.down for l in m.links]) }
 pub fn Machine.up(m: Machine) -> Option<u64> { sum([l.up for l in m.links]) }
+
+/// What rows have a share of: what the interfaces carried, what programs exchanged, or both.
+pub fn Machine.rate(m: Machine, traffic: Traffic) -> Option<u64> {
+    match traffic {
+        .External => sum([m.down(), m.up()])
+        .Local => sum([m.local_down, m.local_up])
+        .All => sum([m.down(), m.up(), m.local_down, m.local_up])
+    }
+}
 
 priv fn sum(xs: Vec<Option<u64>>) -> Option<u64> {
     let out: Option<u64> = .None
@@ -101,7 +113,8 @@ pub fn Network.machine(mut n: Network, now: u64, rescan: bool) -> Machine needs 
         down: purpose(c.to.carried.down - c.from.carried.down, c.to.traced.down - c.from.traced.down, c.to.contained.down - c.from.contained.down)
         up: purpose(c.to.carried.up - c.from.carried.up, c.to.traced.up - c.from.traced.up, c.to.contained.up - c.from.contained.up)
     }) } else { .None }
-    Machine { links, minute, quality: n.flows.quality(), since: n.flows.since }
+    let local = n.flows.local()
+    Machine { links, minute, quality: n.flows.quality(), local_down: local.down, local_up: local.up, since: n.flows.since }
 }
 
 /// A connection through a tunnel can have carried more than the interface under it, which sees it
