@@ -435,3 +435,25 @@ test "selecting a process reads its unit's file cache, even from a cgroup inside
         assert s.find(key) == .Some(0)
     }
 }
+
+/// Makes `/proc/PID/io` say that a process has written this much.
+priv fn write_io(pid: u32, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } { put("/proc/$pid/io", "read_bytes: 0\nwrite_bytes: $bytes\ncancelled_write_bytes: 0\n")? }
+
+test "disk use is read on every tick of its page, and with the rescans otherwise" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10 })?
+        write_io(10, 0)?
+        let c = Collector.open(.None)
+        let first = tick(mut c)
+        assert first.disk.since.is_none() && find(first, 10).disk is .Some(d) && d.write.is_none()
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        write_io(10, 4000)?
+        let quiet = tick(mut c)
+        assert quiet.disk.since.is_none() && find(quiet, 10).disk is .Some(q) && q.total_written == 0
+        let opened = c.tick(Focus { page: .Disk }, std.time.millis(1000))
+        assert opened.disk.since == .Some(first.at) && find(opened, 10).disk is .Some(o) && o.write == .Some(2000) && o.total_written == 4000
+        std.sys.Clock.Test.advance(std.time.millis(8000))
+        assert tick(mut c).disk.since == .Some(opened.at)
+    }
+}

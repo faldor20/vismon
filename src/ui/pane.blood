@@ -11,6 +11,7 @@ struct Selected {
     parent: str = ""
     origin: str = ""
     unit_cache: Option<u64> = .None
+    unit_disk: Option<vismon.disk.Unit> = .None
     exited: bool = false
 }
 
@@ -24,6 +25,7 @@ fn Selected.refresh(mut d: Selected, snap: vismon.collector.Snapshot) {
         d.parent = ""
         for up in snap.processes { if up.key.pid == p.ppid { d.parent = "${up.name} (${p.ppid})" } }
         d.unit_cache = snap.unit_cache
+        d.unit_disk = snap.unit_disk
     }
 }
 
@@ -31,20 +33,52 @@ const PLOT_H: f32 = 96.0
 const GUTTER: f32 = 46.0
 
 fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v: ui.View<Msg>) {
-    let i = st.ink
-    let steps = s.history.steps(d.key, d.total, s.range)
-    let span = s.range.span()
-    let since = s.history.now().to_i64() - span.to_i64()
-    let at = if s.cross is .Some(x) { std.num.min((span.to_f64() * x.to_f64()).to_i64(), span.to_i64()) } else { span.to_i64() }
-    // With no pointer over a graph the readings are the latest, which for an exited process is its last.
-    let read: Option<vismon.history.Step> = .None
-    for x in steps { if s.cross.is_none() || (x.from.to_i64() < since + at && since + at <= x.to.to_i64()) { read = .Some(x) } }
-    let when = if s.cross is .Some(_) { "${vismon.format.duration((span.to_i64() - at).to_u64() / 1_000_000_000)} ago" } else { "" }
-
-    let rule = v.style(ui.Style { bg: .Some(i.t.border) })
+    let rule = v.style(ui.Style { bg: .Some(st.ink.t.border) })
     v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
     titlebar(d, s, st, mut v)
+    let steps = s.history.steps(d.key, d.total, s.range)
+    match s.page {
+        .Memory => memory_graphs(steps, s, ram_total, st, mut v)
+        .Disk => rate_graphs([
+            Flow { name: "Read", color: st.ink.ram, now: [x.rates.read for x in steps], peak: [x.peak_rates.read for x in steps] }
+            Flow { name: "Write", color: st.ink.gpu, now: [x.rates.write for x in steps], peak: [x.peak_rates.write for x in steps] }
+        ], steps, s, st, mut v)
+        .Network => ()
+    }
+    v.col("about", ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("facts", facts(d, s.page, uptime), .Fill, .Fixed(18.0), st.muted)
+        v.text_box("command", d.process.command, .Fill, .Fixed(18.0), st.muted)
+    }
+}
 
+/// The time the graphs show, and where in it the crosshair is, in nanoseconds from its start.
+@derive(Copy)
+priv struct Frame { since: i64, span: u64, at: i64 }
+
+priv fn frame(s: State) -> Frame {
+    let span = s.range.span()
+    let at = if s.cross is .Some(x) { std.num.min((span.to_f64() * x.to_f64()).to_i64(), span.to_i64()) } else { span.to_i64() }
+    Frame { since: s.history.now().to_i64() - span.to_i64(), span, at }
+}
+
+/// The step the graphs' readings are of. With no pointer over a graph that's the latest, which for an
+/// exited process is its last.
+priv fn read_step(steps: Vec<vismon.history.Step>, f: Frame, s: State) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..steps.len() { if s.cross.is_none() || (steps[i].from.to_i64() < f.since + f.at && f.since + f.at <= steps[i].to.to_i64()) { out = .Some(i) } }
+    out
+}
+
+priv fn when(f: Frame, s: State) -> str {
+    if s.cross is .Some(_) { "${vismon.format.duration((f.span.to_i64() - f.at).to_u64() / 1_000_000_000)} ago" } else { "" }
+}
+
+priv fn memory_graphs(steps: Vec<vismon.history.Step>, s: State, ram_total: u64, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    let f = frame(s)
+    let read: Option<vismon.history.Step> = if read_step(steps, f, s) is .Some(n) { .Some(steps[n]) } else { .None }
+    let since = f.since
+    let span = f.span
     let ram: Vec<f64> = [x.usage.ram.to_f64() for x in steps]
     let gpu: Vec<f64> = [(x.usage.ram + (x.usage.gpu ?? 0)).to_f64() for x in steps]
     let held: Vec<f64> = [x.usage.in_ram().to_f64() for x in steps]
@@ -78,7 +112,7 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
                 let now = if read is .Some(x) && x.usage.cpu is .Some(c) { vismon.format.percent(c) } else { "" }
                 v.text("cpu", "CPU  $now", st.plain)
                 v.spacer("gap", .Fill, .Hug)
-                v.text("when", when, st.muted)
+                v.text("when", when(f, s), st.muted)
             }
             let bands: Vec<Band> = [Band { color: i.cpu, tops: move cpu }]
             if averaged { bands.insert(0, Band { color: i.peak, tops: move peak_cpu }) ?? () }
@@ -86,10 +120,42 @@ fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v:
             plot(g, steps, bands, .None, s, st, mut v)
         }
     }
-    v.col("about", ui.Box { gap: 2.0 }) { mut v =>
-        v.text_box("facts", facts(d, uptime), .Fill, .Fixed(18.0), st.muted)
-        v.text_box("command", d.process.command, .Fill, .Fixed(18.0), st.muted)
+}
+
+/// One way of a resource's traffic, with a value for each step. `None` is unknown.
+priv struct Flow { name: str, color: ui.Color, now: Vec<Option<u64>>, peak: Vec<Option<u64>> }
+
+/// Two graphs side by side.
+priv fn rate_graphs(flows: Vec<Flow>, steps: Vec<vismon.history.Step>, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let width = (v.width() - 2.0 * PAD - 2.0 * GAP) / 2.0
+    v.row("graphs", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        for n in 0..flows.len() { v.col_ix(n, ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v => rate_graph(flows[n], steps, width, n + 1 == flows.len(), s, st, mut v) } }
     }
+}
+
+priv fn rate_graph(w: Flow, all: Vec<vismon.history.Step>, width: f32, timed: bool, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let f = frame(s)
+    // Steps it isn't known for are left out, which leaves a gap.
+    let known = [n for n in 0..all.len() if w.now[n].is_some()]
+    let steps: Vec<vismon.history.Step> = [all[n] for n in known]
+    let tops: Vec<f64> = [(w.now[n] ?? 0).to_f64() for n in known]
+    let peaks: Vec<f64> = [(w.peak[n] ?? 0).to_f64() for n in known]
+    let read = read_step(steps, f, s)
+    v.row("read", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.row("now", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            swatch(w.color, mut v)
+            v.text("text", "${w.name}  ${if read is .Some(n) { vismon.format.rate(tops[n].to_u64()) } else { "" }}", st.plain)
+        }
+        v.spacer("gap", .Fill, .Hug)
+        if timed { v.text("when", when(f, s), st.muted) }
+    }
+    let averaged = s.range is .SixHours
+    let top = rate_ceiling(largest(peaks))
+    let bands: Vec<Band> = [Band { color: w.color, tops: move tops }]
+    let peak: Option<str> = if !averaged { .None } else if read is .Some(n) { .Some(vismon.format.rate(peaks[n].to_u64())) } else { .Some("") }
+    if averaged { bands.insert(0, Band { color: st.ink.peak, tops: move peaks }) ?? () }
+    let g = Plot { axes: Axes { since: f.since, span: f.span, top, width: width - GUTTER, height: PLOT_H }, labels: (vismon.format.amount(top.to_u64()), vismon.format.amount((top / 2.0).to_u64())), peak }
+    plot(g, steps, bands, .None, s, st, mut v)
 }
 
 priv fn titlebar(d: Selected, s: State, st: Styles, mut v: ui.View<Msg>) {
@@ -110,10 +176,10 @@ priv fn titlebar(d: Selected, s: State, st: Styles, mut v: ui.View<Msg>) {
                 v.button_box("total", "Total", .Fixed(48.0), .Fixed(20.0), if d.total { on } else { off }, .Select { key: d.key, total: true })
             }
         }
-        v.row("scale", ui.Box { w: .Hug, style: group }) { mut v =>
+        if s.page is .Memory { v.row("scale", ui.Box { w: .Hug, style: group }) { mut v =>
             v.button_box("fit", "Fit", .Fixed(40.0), .Fixed(20.0), if s.whole_ram { off } else { on }, .Scale { whole_ram: false })
             v.button_box("whole", "Of all RAM", .Fixed(76.0), .Fixed(20.0), if s.whole_ram { on } else { off }, .Scale { whole_ram: true })
-        }
+        } }
         v.row("range", ui.Box { w: .Hug, style: group }) { mut v =>
             v.button_box("1m", "1 min", .Fixed(48.0), .Fixed(20.0), if s.range is .Minute { on } else { off }, .Show { range: .Minute })
             v.button_box("10m", "10 min", .Fixed(48.0), .Fixed(20.0), if s.range is .TenMinutes { on } else { off }, .Show { range: .TenMinutes })
@@ -161,19 +227,29 @@ priv fn reading(key: str, name: str, value: str, color: ui.Color, line: bool, w:
     }
 }
 
-priv fn facts(d: Selected, uptime: u64) -> str {
+priv fn facts(d: Selected, page: vismon.collector.Page, uptime: u64) -> str {
     let p = d.process
-    let out: Vec<str> = ["started ${vismon.format.duration(d.key.age(uptime))} ago"]
+    let out: Vec<str> = []
+    if page is .Disk { disk_facts(d, mut out) }
+    out.push("started ${vismon.format.duration(d.key.age(uptime))} ago")
     if !d.origin.is_empty() { out.push("from ${d.origin}") }
     if !d.parent.is_empty() { out.push("parent ${d.parent}") }
     out.push(if p.threads == 1 { "1 thread" } else { "${p.threads} threads" })
-    if p.gpu_purgeable > 0 { out.push("${vismon.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
-    if p.vram > 0 { out.push("${vismon.format.size(p.vram)} on the graphics card") }
+    if page is .Memory && p.gpu_purgeable > 0 { out.push("${vismon.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
+    if page is .Memory && p.vram > 0 { out.push("${vismon.format.size(p.vram)} on the graphics card") }
     // Last, as a unit's name can be too long to fit.
     if !p.unit.is_empty() {
-        out.push(if d.unit_cache is .Some(size) { "${vismon.format.size(size)} of reclaimable file cache in ${p.unit}" } else { "in ${p.unit}" })
+        out.push(if page is .Memory && d.unit_cache is .Some(size) { "${vismon.format.size(size)} of reclaimable file cache in ${p.unit}" } else { "in ${p.unit}" })
     }
     std.text.join(out, "   ")
+}
+
+priv fn disk_facts(d: Selected, mut out: Vec<str>) {
+    if d.process.disk is .Some(use) {
+        if use.partial { out.push("these are its whole unit's figures") }
+        if use.cancelled > 0 { out.push("${vismon.format.amount(use.cancelled)} never written, as the file was deleted first") }
+    } else { out.push("its disk use can't be read") }
+    if d.unit_disk is .Some(u) { out.push("whole unit: read ${vismon.format.rate(u.read)}, write ${vismon.format.rate(u.write)}, re-read ${vismon.format.rate(u.reread)}") }
 }
 
 /// One value for each step of a graph.

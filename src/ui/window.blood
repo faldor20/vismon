@@ -128,6 +128,7 @@ priv fn State.turn(mut s: State, to: vismon.collector.Page) {
 
 priv fn State.restore_layout(mut s: State) {
     let own = s.layouts[place(PAGES, s.page)].clone()
+    s.choice.headline = headline(s.page)
     s.choice.sort = own.sort
     s.choice.descending = own.descending
     s.hidden = own.hidden.clone()
@@ -436,6 +437,7 @@ priv fn State.select(mut s: State, key: vismon.collector.Key, total: bool) {
         d.refresh(snap)
         // What was read for the process selected before isn't about this one.
         d.unit_cache = .None
+        d.unit_disk = .None
         s.selected = .Some(move d)
         s.refused = ""
     }
@@ -550,6 +552,7 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
 
 const SANDBOXED: str = "Most of your processes can't be read, so RAM and GPU are incomplete. vismon is running inside a sandbox, such as an AppImage's: start it from a normal terminal instead."
 
+/// A part of a bar. `about` explains it in the status line.
 priv struct Segment { name: str, about: str, size: u64, color: ui.Color }
 
 /// The machine's RAM, swap and CPU. Returns an explanation of whichever part is under the pointer.
@@ -760,7 +763,7 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
                     let quiet = row.dimmed || row.is_self
                     if row.is_self { v.text("text", "self", faint) } else { v.text("text", snap.processes[row.process].name, if quiet { faint } else { st.plain }) }
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
-                    if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${vismon.format.size(size)}", faint) }
+                    if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${if s.page is .Memory { vismon.format.size(size) } else { vismon.format.rate(size) }}", faint) }
                 }
                 for n in 0..all.len() { if !s.shows(all[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", cell(u, all[n].by), .Fill, .Hug, num) } }
                 v.row("share", ui.Box { w: .Fixed(share_w), h: .Fixed(8.0), style: track }) { mut v => share(s.page, u, snap, share_w, st.ink, mut v) }

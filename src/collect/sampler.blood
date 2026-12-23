@@ -2,7 +2,8 @@
 namespace vismon.sampler
 
 /// What the window asks of the thread. Sending one takes effect at once: if a sample is overdue
-/// under the new interval, it is taken immediately.
+/// under the new interval, it is taken immediately, and so is one for a page that was just opened and
+/// whose figures are older than that.
 pub struct Plan {
     pub interval: std.time.Duration = std.time.millis(2000)
     pub focus: vismon.collector.Focus = vismon.collector.Focus {}
@@ -43,7 +44,9 @@ pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: st
             if move got is .Ok(next) {
                 // The first snapshot can be ready before the window is.
                 if plan.window != next.window { let _ = Wake.post_event(next.window, SAMPLE_READY, 0, 0, 0) }
+                let opened = plan.focus.page != next.focus.page
                 plan = move next
+                if opened && collector.read_at(plan.focus.page) is .Some(at) && std.sys.Clock.now() - at >= plan.interval.ns.to_u64() { break }
             }
         }
         first = false

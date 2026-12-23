@@ -120,3 +120,36 @@ test "each drive and interface has a graph, with gaps while it's gone" {
     assert l.len() == 2 && l[1].rates.down == .Some(64) && l[1].rates.up == .Some(0) && l[1].rates.read.is_none()
     assert h.drive("sdb").is_empty()
 }
+
+/// A snapshot in which the parent's disk use was read, for the first time since `since` seconds, or
+/// wasn't.
+priv fn wrote(at: u64, since: Option<u64>, rate: u64) -> vismon.collector.Snapshot {
+    let s = snap(at, 1, false)
+    s.disk.since = if since is .Some(t) { .Some(t * SECOND) } else { .None }
+    s.processes[0].disk = .Some(vismon.disk.Use { read_now: .Some(0), write_now: .Some(rate) })
+    move s
+}
+
+test "a reading of disk use goes to every tick it covers" {
+    let h = History.new()
+    h.see(wrote(100, .None, 0), .None)
+    h.see(wrote(102, .None, 999), .None)
+    h.see(wrote(104, .None, 999), .None)
+    assert h.steps(PARENT, false, .Minute)[2].rates.write.is_none()
+    h.see(wrote(106, .Some(102), 160), .None)
+    assert [x.rates.write ?? 7 for x in h.steps(PARENT, false, .Minute)] == [7, 7, 160, 160]
+}
+
+test "a minute waits for the reading that completes it" {
+    let h = History.new()
+    h.see(wrote(0, .None, 0), .None)
+    h.see(wrote(30, .Some(0), 160), .None)
+    h.see(wrote(60, .None, 0), .None)
+    h.see(wrote(70, .Some(30), 1600), .None)
+    h.see(wrote(80, .None, 0), .None)
+    let s = h.steps(PARENT, false, .SixHours)
+    assert s[0].to == 70 * SECOND && s[1].to == 80 * SECOND
+    // 30 s at 160 and 40 s at 1600.
+    assert s[0].rates.write == .Some(992) && s[0].peak_rates.write == .Some(1600)
+    assert s[1].rates.write.is_none()
+}

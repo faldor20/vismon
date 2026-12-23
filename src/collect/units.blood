@@ -1,0 +1,56 @@
+/// The unit rule: when no process of a cgroup can be read, what the kernel says of the whole cgroup is
+/// charged to its first process.
+namespace vismon.units
+
+/// A process, as far as the rule needs to know it.
+pub struct Member { pub key: vismon.collector.Key, pub ppid: u32, pub cgroup: str }
+
+/// Where a cgroup's directory is.
+pub fn directory(path: str) -> str { "/sys/fs/cgroup$path" }
+
+/// The path without its last part, and nothing for the root.
+pub fn parent(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
+
+/// The process in `group` that started the rest: the one whose parent is outside it, or the oldest if
+/// there are several. `group` has indexes into `members`, and isn't empty.
+pub fn first(members: Vec<Member>, group: Vec<u64>) -> u64 {
+    let inside: Set<u32> = Set.new()
+    for i in group { inside.insert(members[i].key.pid) }
+    let best = group[0]
+    let best_leads = false
+    for i in group {
+        let leads = !inside.contains(members[i].ppid)
+        let older = members[i].key.start < members[best].key.start || (members[i].key.start == members[best].key.start && members[i].key.pid < members[best].key.pid)
+        if (leads && !best_leads) || (leads == best_leads && older) { best = i; best_leads = leads }
+    }
+    best
+}
+
+/// Which cgroups account for something. Not every one does, and then the nearest one around it has the
+/// figures.
+pub struct Accounting {
+    /// The file that a cgroup has if it accounts for this.
+    priv file: str
+    priv found: Map<str, str> = Map.new()
+}
+
+pub fn Accounting.of(file: str) -> Accounting { Accounting { file: file.clone() } }
+
+/// Forgets what was found, as a cgroup can start accounting at any time.
+pub fn Accounting.forget(mut a: Accounting) { a.found = Map.new() }
+
+/// The innermost cgroup at or around `path` that has the figures, or nothing if that's the root.
+pub fn Accounting.at(mut a: Accounting, path: str) -> str needs { std.sys.Fs } {
+    if path.len() < 2 { return "" }
+    if a.found.get_cloned(path) is .Some(known) { return known }
+    let out = if std.sys.Fs.exists("${directory(path)}/${a.file}") ?? false { path.clone() } else { a.at(parent(path)) }
+    a.found.insert(path.clone(), out.clone())
+    move out
+}
+
+/// The nearest of `groups` around `path`, not counting itself.
+pub fn around<T>(groups: Map<str, T>, path: str) -> Option<str> {
+    let up = parent(path)
+    while !up.is_empty() { if groups.contains(up) { return .Some(up) }; up = parent(up) }
+    .None
+}

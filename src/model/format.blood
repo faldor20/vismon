@@ -33,6 +33,9 @@ pub fn amount(bytes: u64) -> str {
 /// Bytes a second.
 pub fn rate(bytes: u64) -> str { if bytes == 0 { "0" } else { "${amount(bytes)}/s" } }
 
+/// Like `rate` and `amount`, marked with `~` when `partial`.
+pub fn about(text: str, partial: bool) -> str { if partial && text != "0" { "~$text" } else { text.clone() } }
+
 pub fn millis(ms: f64) -> str { if ms < 9.95 { "${std.text.fmt_f64_fixed(ms, 1)} ms" } else { "${std.text.fmt_f64_fixed(ms, 0)} ms" } }
 
 pub fn percent(x: f64) -> str {

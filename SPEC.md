@@ -193,7 +193,7 @@ A persistent toggle that applies in App and Parent modes.
 | Parent row shows | Total | Self |
 | Sort uses | Total | Self |
 | Expanded parent | Total, with a "self" row as its first child | Self |
-| Collapsed parent | Total | Self, plus a muted "+N hidden, X GB" |
+| Collapsed parent | Total | Self, plus a muted "+N hidden, X GB", or their rate on the other pages |
 | Detail pane opens on | Total | Self |
 
 With rollup on, a parent and its children overlap by design. Any footer sum therefore counts top-level rows only.
@@ -348,10 +348,14 @@ Disk and network, from a similar probe:
 | `diskstats`, `net/dev`, `vmstat` | under 0.3 ms | every tick | every tick |
 | `/proc/PID/io` | 1 ms for 91 processes | every tick | every 10 s |
 | TCP sockets | 3.2 ms for 161 | every tick | every 10 s |
-| cgroup `io.stat` | 6 ms for 117 | every 10 s | every 10 s |
+| cgroup `io.stat` | 6 ms for 117 | every tick for units charged by the unit rule, the rest every 10 s | every 10 s |
 | Containers' `net/dev` | not measured, about 10 files | every tick | every 10 s |
 
 All pages keep recording, so their graphs have a past when opened. The counters are cumulative, so slower sampling loses detail but no bytes, apart from short connections. Opening a page samples at once if its data is older than the interval. `majflt` comes with `stat`, on every tick.
+
+Charged units' `io.stat` is read as often as `/proc/PID/io`, or services' rows would lag behind the rest of the table. Those are 38 files here and cost 0.15 ms.
+
+Processes that come and go, and their parents, are followed on every tick, because by the next reading nothing would say whose child an exited process was.
 
 `smaps_rollup` makes the kernel walk the page tables, so a faster language will not help much. One large process took 15 ms, and the walk can briefly contend with that process's own memory operations. Rules:
 
@@ -383,6 +387,8 @@ In-memory ring buffers of 36-byte samples (CPU, RAM, GPU, zswap, swap, read, wri
 - 10 minutes at the tick rate: 300 samples at 2 s
 - 6 hours of 1-minute averages, weighted by time, with the peaks of CPU, In RAM and the four rates
 
+A reading of a process's disk or network use covers every tick since the last one, so its rate is written to all of those. A minute ends on a tick with a reading, and can take up to 10 s longer for it.
+
 The machine's CPU, and the rates of each drive and interface, are kept at the tick rate too. Their graphs cover 5 minutes, which fits at every refresh setting.
 
 That is about 33 KB per series, or 10 MB for 300 series. A process also records a Total series from when it first has a child. Reconstructing it later would lose children that have exited. A process's history goes when it exits, unless the detail pane is open on it, since nothing else can show it.
@@ -403,6 +409,7 @@ The main namespaces:
 
 - **`collector`**: no UI dependency. Reads through Blood's `std.sys.Fs` service, so tests run on an in-memory `/proc`. `procfs` holds the pure parsers. Public surface: `Collector.tick(focus, budget) -> Snapshot`, where `Focus` names the selected and visible processes.
 - **`disk`**: drives, `/proc/PID/io` and cgroup `io.stat`, with the debts of exited children. Called by `collector`.
+- **`units`**: the unit rule, shared by `disk` and `network`. Pure, apart from finding the cgroups that keep an account.
 - **`network`**: turns lists of connections and namespaces into traffic per process. Called by `collector`. Asking the kernel is a service, as in `display`, so tests supply their own connections; the two share the netlink code.
 - **`display`**: asks the kernel which sockets belong to the display server's clients. A service, so tests supply their own list.
 - **`tree`**: groups a `Snapshot` into a `Forest` with totals, and turns that into rows by rollup, filter and sort. Pure.
@@ -474,7 +481,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake. Done, except the one-hour run.
 
 5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
-6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane.
+6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane. Done.
 7. **Network.** Connections, owners, containers, the Network table, bars and pane.
 8. **Connections.** The list in the pane.
 

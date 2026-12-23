@@ -325,3 +325,39 @@ pub fn links(text: [u8]) -> Vec<LinkLine> {
     }
     move out
 }
+
+/// What a process, or a cgroup, has had read and written, in bytes. `cancelled` was never written
+/// after all, because its file was deleted first.
+@derive(Copy, Eq, Show)
+pub struct Io { pub read: u64 = 0, pub written: u64 = 0, pub cancelled: u64 = 0 }
+
+/// `/proc/PID/io`. Its `rchar` and `wchar` count pipes and sockets too.
+pub fn io(text: [u8]) -> Io { Io { read: count(text, b"read_bytes"), written: count(text, b"write_bytes"), cancelled: count(text, b"cancelled_write_bytes") } }
+
+/// A cgroup's `io.stat`, counting only `devices`. The same bytes are listed again for the layers they
+/// went through.
+pub fn io_stat(text: [u8], devices: Vec<str>) -> Io {
+    let out = Io {}
+    for d in devices {
+        let line = after(text, std.bytes.of_str(d), ' ')
+        let at: u64 = 0
+        while at < line.len() {
+            let end = std.bytes.find_byte(line, at, line.len(), ' ')
+            let word = line[at..end]
+            at = end + 1
+            if word.starts_with(b"rbytes=") { out.read += number(word[7..]) }
+            if word.starts_with(b"wbytes=") { out.written += number(word[7..]) }
+        }
+    }
+    out
+}
+
+/// Whether `/proc/swaps` has any swap that isn't on zram.
+pub fn has_disk_swap(text: [u8]) -> bool {
+    let at = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    while at < text.len() {
+        if !text[at..].starts_with(b"/dev/zram") { return true }
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+    }
+    false
+}

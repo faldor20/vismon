@@ -1,0 +1,229 @@
+namespace vismon.disk
+
+const MB: u64 = 1_000_000
+
+/// The cgroups processes can be in.
+@derive(Copy)
+priv enum Home { App, Db, Inner }
+
+priv fn Home.path(h: Home) -> str { match h { .App => "/user.slice/a.scope", .Db => "/system.slice/db.service", .Inner => "/system.slice/db.service/inner" } }
+
+/// A process in a made-up `/proc`. One without counters refuses to be read.
+@derive(Copy)
+priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, home: Home = .App, io: Option<vismon.procfs.Io> }
+
+/// What the kernel would say, and what `Disk` makes of it.
+priv struct Bench { disk: Disk = Disk.new(), now: u64 = 0 }
+
+priv fn did(read: u64, written: u64) -> Option<vismon.procfs.Io> { .Some(vismon.procfs.Io { read: read * MB, written: written * MB }) }
+
+priv fn key(p: Fake) -> vismon.collector.Key { vismon.collector.Key { pid: p.pid, start: if p.start == 0 { p.pid.to_u64() } else { p.start } } }
+
+/// Refuses files that say `denied`.
+priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if (std.sys.Fs.read_text(path) ?? "") == "denied" { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    ..
+}
+
+priv fn write(procs: Vec<Fake>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/proc")?
+    for p in procs {
+        put("/proc/${p.pid}/io", if p.io is .Some(io) { "read_bytes: ${io.read}\nwrite_bytes: ${io.written}\ncancelled_write_bytes: ${io.cancelled}\n" } else { "denied" })?
+    }
+}
+
+priv fn members(procs: Vec<Fake>) -> Vec<vismon.units.Member> { [vismon.units.Member { key: key(p), ppid: p.ppid, cgroup: p.home.path() } for p in procs] }
+
+/// A tick `seconds` after the one before, in which these processes live.
+priv fn Bench.tick(mut b: Bench, seconds: u64, procs: Vec<Fake>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write(procs)?
+    b.see(seconds, procs)
+}
+
+/// A tick that lists `procs`, whatever `/proc` has by the time it's read.
+priv fn Bench.see(mut b: Bench, seconds: u64, procs: Vec<Fake>) needs { std.sys.Fs } {
+    b.now += seconds * SECOND
+    b.disk.devices = ["259:0"]
+    b.disk.follow(members(procs), b.now)
+    b.disk.read(members(procs), b.now, true)
+}
+
+/// Megabytes a second written, or -1 when it isn't known.
+priv fn Bench.writes(b: Bench, p: Fake) -> i64 {
+    if b.disk.used(key(p)) is .Some(u) && u.write is .Some(n) { ((n + MB / 2) / MB).to_i64() } else { -1 }
+}
+
+/// Megabytes written in all.
+priv fn Bench.total(b: Bench, p: Fake) -> i64 { if b.disk.used(key(p)) is .Some(u) { (u.total_written / MB).to_i64() } else { -1 } }
+
+test "a process is charged for what it does while watched, and its total goes back to its start" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10, io: did(5, 100) }])?
+        assert b.writes(Fake { pid: 10, io: .None }) == -1 && b.total(Fake { pid: 10, io: .None }) == 100
+        let busy = Fake { pid: 10, io: .Some(vismon.procfs.Io { read: 25 * MB, written: 150 * MB, cancelled: 10 * MB }) }
+        let fresh = Fake { pid: 11, io: did(0, 20) }
+        b.tick(2, [busy, fresh])?
+        assert b.writes(busy) == 20 && b.total(busy) == 140
+        assert b.disk.used(key(busy)) is .Some(u) && u.read == .Some(10 * MB) && u.cancelled == 10 * MB && !u.partial
+        // It started since the last reading, so all it wrote is new.
+        assert b.writes(fresh) == 10
+        b.tick(10, [busy, fresh])?
+        assert b.writes(busy) == 0 && b.writes(fresh) == 0
+    }
+}
+
+test "what an exited child did isn't charged to the parent that reaps it" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        let shell = Fake { pid: 10, io: did(0, 1) }
+        b.tick(0, [shell])?
+        b.tick(2, [shell, Fake { pid: 11, ppid: 10, io: did(0, 500) }])?
+        // It writes 6 more and exits, and the shell writes 4 itself.
+        let after = Fake { pid: 10, io: did(0, 511) }
+        b.tick(2, [after])?
+        assert b.writes(after) == 3 && b.total(after) == 511
+        // The debt is paid only once.
+        let more = Fake { pid: 10, io: did(0, 551) }
+        b.tick(2, [more])?
+        assert b.writes(more) == 8
+    }
+}
+
+test "a debt waits for a slow parent, but not for ever" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        let parent = Fake { pid: 10, io: did(0, 0) }
+        b.tick(0, [parent, Fake { pid: 11, ppid: 10, io: did(0, 300) }])?
+        b.tick(10, [parent])?
+        b.tick(10, [Fake { pid: 10, io: did(0, 310) }])?
+        assert b.writes(parent) == 1
+        let next = Fake { pid: 12, ppid: 10, io: did(0, 100) }
+        b.tick(10, [Fake { pid: 10, io: did(0, 310) }, next])?
+        for _ in 0..7 { b.tick(10, [Fake { pid: 10, io: did(0, 310) }])? }
+        // It ignores its children, so this is its own.
+        b.tick(10, [Fake { pid: 10, io: did(0, 370) }])?
+        assert b.writes(parent) == 6
+    }
+}
+
+test "a debt goes to whoever adopted the child, and through parents that exit with it" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        let zero = did(0, 0)
+        let top = Fake { pid: 10, io: zero }
+        let shell = Fake { pid: 11, ppid: 10, io: did(0, 2) }
+        let make = Fake { pid: 12, ppid: 11, io: did(0, 30) }
+        let cc = Fake { pid: 13, ppid: 12, io: did(0, 200) }
+        b.tick(0, [top, shell, make, cc])?
+        b.tick(2, [Fake { pid: 10, io: did(0, 232) }])?
+        assert b.writes(top) == 0 && b.total(top) == 232
+
+        let c = Bench {}
+        c.tick(0, [top, shell, Fake { pid: 13, ppid: 11, io: did(0, 200) }])?
+        // The shell is gone, so the child's next parent is the top one.
+        c.tick(2, [Fake { pid: 10, io: did(0, 2) }, Fake { pid: 13, ppid: 10, io: did(0, 200) }])?
+        c.tick(2, [Fake { pid: 10, io: did(0, 202) }])?
+        assert c.writes(top) == 0
+    }
+}
+
+test "a child that exits in the middle of a reading is settled in the same one" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        let parent = Fake { pid: 10, io: did(0, 0) }
+        let child = Fake { pid: 11, ppid: 10, io: did(0, 400) }
+        b.tick(0, [parent, child])?
+        write([Fake { pid: 10, io: did(0, 400) }])?
+        b.see(2, [parent, child])
+        assert b.writes(parent) == 0 && b.disk.used(key(child)).is_none()
+        // The debt isn't made a second time when the process is missed.
+        b.tick(2, [Fake { pid: 10, io: did(0, 480) }])?
+        assert b.writes(parent) == 20
+    }
+}
+
+test "a reused PID is another process, and counters that go back charge nothing" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        b.tick(0, [Fake { pid: 10, io: did(0, 900) }])?
+        let other = Fake { pid: 10, start: 77, io: did(0, 40) }
+        b.tick(2, [other])?
+        assert b.writes(other) == 20 && b.disk.used(key(Fake { pid: 10, io: .None })).is_none()
+        b.tick(2, [Fake { pid: 10, start: 77, io: did(0, 1) }])?
+        assert b.writes(other) == 10
+    }
+}
+
+/// A cgroup's `io.stat`, with another drive that doesn't count.
+priv fn unit(path: str, written: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/sys/fs/cgroup$path/io.stat", "7:0 rbytes=9 wbytes=99999999999\n259:0 rbytes=0 wbytes=${written * MB} rios=1 wios=1 dbytes=0 dios=0\n")?
+}
+
+test "a unit that can't be read is charged to its first process, without the units inside it" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        let main = Fake { pid: 20, home: .Db, io: .None }
+        let worker = Fake { pid: 21, ppid: 20, home: .Db, io: .None }
+        let inner = Fake { pid: 22, ppid: 20, home: .Inner, io: .None }
+        unit("/system.slice", 9000)?
+        unit("/system.slice/db.service", 1000)?
+        unit("/system.slice/db.service/inner", 600)?
+        b.tick(0, [main, worker, inner])?
+        assert b.writes(main) == -1 && b.total(main) == 400 && b.disk.used(key(worker)).is_none()
+        unit("/system.slice/db.service", 1100)?
+        unit("/system.slice/db.service/inner", 680)?
+        b.tick(2, [main, worker, inner])?
+        assert b.writes(main) == 10 && b.writes(inner) == 40 && b.total(main) == 420
+        assert b.disk.used(key(main)) is .Some(u) && u.partial
+        // The inner one ends. Its bytes stay in the outer one's figures, and are no new traffic.
+        b.tick(2, [main, worker])?
+        assert b.writes(main) == 5
+        b.tick(10, [main, worker])?
+        assert b.writes(main) == 0
+        // Restarted, so it counts from zero.
+        unit("/system.slice/db.service", 30)?
+        b.tick(10, [main])?
+        assert b.writes(main) == 3
+    }
+}
+
+test "a cgroup with a readable process in it is charged to nobody" {
+    provide { std.sys.MemFs, Refusing } {
+        let b = Bench {}
+        unit("/user.slice/a.scope", 500)?
+        let hidden = Fake { pid: 20, io: .None }
+        b.tick(0, [hidden, Fake { pid: 21, ppid: 20, io: did(0, 1) }])?
+        assert b.disk.used(key(hidden)).is_none()
+        // Now it is the only one left, and has a figure of its own from here on.
+        b.tick(2, [hidden])?
+        unit("/user.slice/a.scope", 520)?
+        b.tick(2, [hidden])?
+        assert b.writes(hidden) == 10
+    }
+}
+
+test "the bars add up to the root cgroup" {
+    provide { std.sys.MemFs, Refusing } {
+        std.sys.Fs.make_dir_all("/sys/block/nvme0n1/device")?
+        put("/proc/swaps", "Filename Type Size Used Priority\n/dev/nvme0n1p7 partition 9 1 0\n")?
+        let d = Disk.new()
+        for (at, root, user, system, init, counter) in [(0u64, 1000u64, 100u64, 200u64, 0u64, 0u64), (60, 1500, 220, 350, 40, 256)] {
+            put("/proc/diskstats", "259 0 nvme0n1 1 0 8 1 1 0 8 1 0 9 9 0 0\n")?
+            put("/proc/vmstat", "workingset_refault_file ${counter * 2}\npswpin $counter\npswpout 0\n")?
+            unit("", root)?
+            unit("/user.slice", user)?
+            unit("/system.slice", system)?
+            unit("/init.scope", init)?
+            let m = d.machine(at * SECOND, true)
+            assert m.minute.is_some() == (at > 0)
+            if m.minute is .Some(x) {
+                assert x.written.apps == 120 * MB && x.written.services == 190 * MB && x.written.kernel == 190 * MB && x.written.all() == 500 * MB
+                assert x.read.all() == 0 && x.reread == 512 * 4096 && x.swap_read == .Some(256 * 4096) && x.swap_written == .Some(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+namespace vismon.units
+
+priv fn member(pid: u32, ppid: u32, start: u64) -> Member { Member { key: vismon.collector.Key { pid, start }, ppid, cgroup: "" } }
+
+test "the first process is the one started from outside, or the oldest of those" {
+    let m: Vec<Member> = [member(20, 9, 50), member(21, 20, 40), member(30, 1, 60), member(31, 1, 50)]
+    assert first(m, [0, 1]) == 0 && first(m, [1]) == 1
+    assert first(m, [0, 1, 2]) == 0 && first(m, [2, 3]) == 3
+    // Started in the same tick.
+    assert first(m, [3, 0]) == 0
+    // Two that claim each other as parents, as after a PID was reused.
+    assert first([member(5, 6, 9), member(6, 5, 8)], [0, 1]) == 1
+}
+
+test "a cgroup without the figures belongs to the nearest around it that has them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/a.slice/b.service/c")?
+        std.sys.Fs.write("/sys/fs/cgroup/a.slice/io.stat", std.bytes.of_str(""))?
+        let a = Accounting.of("io.stat")
+        assert a.at("/a.slice/b.service/c") == "/a.slice" && a.at("/a.slice") == "/a.slice" && a.at("/z") == "" && a.at("/") == ""
+        std.sys.Fs.write("/sys/fs/cgroup/a.slice/b.service/io.stat", std.bytes.of_str(""))?
+        assert a.at("/a.slice/b.service/c") == "/a.slice"
+        a.forget()
+        assert a.at("/a.slice/b.service/c") == "/a.slice/b.service"
+    }
+}

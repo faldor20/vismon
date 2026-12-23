@@ -4,7 +4,7 @@ namespace vismon
 /// Prints one snapshot as JSON, over two ticks because CPU use needs an interval.
 fn dump() needs { std.sys.Host, vismon.display.Display } {
     let c = vismon.collector.Collector.open(vismon.collector.find_compositor(vismon.settings.load().compositor))
-    let focus = vismon.collector.Focus {}
+    let focus = vismon.collector.Focus { everything: true }
     let _ = c.tick(focus, std.time.millis(10_000))
     std.sys.Clock.sleep(std.time.millis(500))
     let snap = c.tick(focus, std.time.millis(0))

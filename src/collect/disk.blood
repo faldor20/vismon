@@ -23,7 +23,33 @@ pub struct Drive {
 @derive(std.Json)
 pub struct Machine {
     pub drives: Vec<Drive> = []
+    pub minute: Option<Minute> = .None
+    /// When processes were read before, if they were read this tick: what `Use.read_now` covers.
+    pub since: Option<u64> = .None
 }
+
+/// Bytes moved in the last minute, and for what.
+@derive(Copy, std.Json)
+pub struct Minute {
+    pub read: Purpose
+    pub written: Purpose
+    /// Absent when no swap is on a drive.
+    pub swap_read: Option<u64>
+    pub swap_written: Option<u64>
+    /// File data read again because it had been dropped from RAM. Counted in RAM, before the file
+    /// system's compression, so it can be more than what was read.
+    pub reread: u64
+}
+
+/// The programs under `user.slice`, those in every other cgroup, and what the kernel charges to nobody.
+@derive(Copy, std.Json)
+pub struct Purpose { pub apps: u64, pub services: u64, pub kernel: u64 }
+
+pub fn Purpose.all(p: Purpose) -> u64 { p.apps + p.services + p.kernel }
+
+/// What a unit does to the drives, in bytes a second.
+@derive(Copy, std.Json)
+pub struct Unit { pub read: u64, pub write: u64, pub reread: u64 }
 
 /// All drives together.
 pub fn Machine.read(m: Machine) -> Option<u64> { sum([d.read for d in m.drives]) }
@@ -35,28 +61,119 @@ priv fn sum(xs: Vec<Option<u64>>) -> Option<u64> {
     out
 }
 
+/// The machine's counters since boot.
+@derive(Copy)
+priv struct Totals { all: vismon.procfs.Io, apps: vismon.procfs.Io, services: vismon.procfs.Io, swapped_in: u64, swapped_out: u64, reread: u64 }
+
+const PAGE: u64 = 4096
+const MINUTE_S: u64 = 60
+
+/// The unit the pane is open on, and its `io.stat` with what it read again.
+priv struct Watched { path: str = "", recent: vismon.recent.Recent<(vismon.procfs.Io, u64)> = vismon.recent.Recent.over(vismon.collector.RATE_S) }
+
 pub struct Disk {
     /// Names of the physical drives, and of everything else in `diskstats`.
     priv physical: Map<str, bool> = Map.new()
     priv recent: Map<str, vismon.recent.Recent<vismon.procfs.DriveCount>> = Map.new()
+    /// The physical drives' numbers, as `io.stat` names them.
+    priv devices: Vec<str> = []
+    priv minute: vismon.recent.Recent<Totals> = vismon.recent.Recent.over(MINUTE_S)
+    priv swaps_to_disk: bool = false
+    priv processes: Processes = Processes {}
+    priv watched: Watched = Watched {}
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 pub fn Disk.new() -> Disk { Disk {} }
 
-/// Reads the machine's figures. `rescan` looks again at which drives there are.
+/// Notes which processes there are. Comes before the rest on every tick.
+pub fn Disk.follow(mut d: Disk, members: Vec<vismon.units.Member>, now: u64) { d.processes.follow(members, now) }
+
+/// Reads the machine's figures. `rescan` looks again at which drives there are, and at what the last
+/// minute's traffic was for.
 pub fn Disk.machine(mut d: Disk, now: u64, rescan: bool) -> Machine needs { std.sys.Fs } {
     if rescan { d.physical = Map.new() }
-    Machine { drives: d.drives(now) }
+    let drives = d.drives(now)
+    if rescan { d.count(now) }
+    Machine { drives, minute: d.purposes() }
+}
+
+/// Reads what each process has done. `retry` tries those that refused before as well.
+pub fn Disk.read(mut d: Disk, members: Vec<vismon.units.Member>, now: u64, retry: bool) needs { std.sys.Fs } {
+    d.processes.read(members, d.devices, now, retry, mut d.buf)
+}
+
+/// When processes were read before the reading of this tick, if there was one.
+pub fn Disk.since(d: Disk) -> Option<u64> { d.processes.since }
+
+/// When processes were last read.
+pub fn Disk.read_at(d: Disk) -> Option<u64> { d.processes.read_at }
+
+/// What a process did, or its unit if it stands for that. Nothing when neither is known.
+pub fn Disk.used(d: Disk, key: vismon.collector.Key) -> Option<Use> { d.processes.used(key) }
+
+/// What the unit with the cgroup at `path` does. Nothing until the second time in a row.
+pub fn Disk.unit(mut d: Disk, path: str, now: u64) -> Option<Unit> needs { std.sys.Fs } {
+    if d.watched.path != path { d.watched = Watched { path: path.clone() } }
+    let dir = vismon.units.directory(path)
+    if !(vismon.file.load("$dir/io.stat", mut d.buf) is .Read) { return .None }
+    let io = vismon.procfs.io_stat(d.buf, d.devices)
+    let reread = if vismon.file.load("$dir/memory.stat", mut d.buf) is .Read { vismon.procfs.counter(d.buf, b"workingset_refault_file") * PAGE } else { 0 }
+    d.watched.recent.push(now, (io, reread))
+    let c = d.watched.recent.change()?
+    .Some(Unit {
+        read: vismon.recent.per_second(c.to.0.read.saturating_sub(c.from.0.read), c.ns)
+        write: vismon.recent.per_second(c.to.0.written.saturating_sub(c.from.0.written), c.ns)
+        reread: vismon.recent.per_second(c.to.1.saturating_sub(c.from.1), c.ns)
+    })
+}
+
+/// Reads what the bars and the line under them are made of.
+priv fn Disk.count(mut d: Disk, now: u64) needs { std.sys.Fs } {
+    if !(vismon.file.load("/sys/fs/cgroup/io.stat", mut d.buf) is .Read) { return () }
+    let t = Totals { all: vismon.procfs.io_stat(d.buf, d.devices), apps: vismon.procfs.Io {}, services: vismon.procfs.Io {}, swapped_in: 0, swapped_out: 0, reread: 0 }
+    for e in std.sys.Fs.list("/sys/fs/cgroup") ?? [] {
+        if !(vismon.file.load("/sys/fs/cgroup/${e.name}/io.stat", mut d.buf) is .Read) { continue }
+        let io = vismon.procfs.io_stat(d.buf, d.devices)
+        if e.name == "user.slice" { t.apps = io } else { t.services.read += io.read; t.services.written += io.written }
+    }
+    let _ = vismon.file.load("/proc/vmstat", mut d.buf)
+    t.swapped_in = vismon.procfs.counter(d.buf, b"pswpin") * PAGE
+    t.swapped_out = vismon.procfs.counter(d.buf, b"pswpout") * PAGE
+    t.reread = vismon.procfs.counter(d.buf, b"workingset_refault_file") * PAGE
+    let _ = vismon.file.load("/proc/swaps", mut d.buf)
+    d.swaps_to_disk = vismon.procfs.has_disk_swap(d.buf)
+    d.minute.push(now, t)
+}
+
+priv fn Disk.purposes(d: Disk) -> Option<Minute> {
+    let c = d.minute.change()?
+    .Some(Minute {
+        read: purpose(c.to.all.read.saturating_sub(c.from.all.read), c.to.apps.read.saturating_sub(c.from.apps.read), c.to.services.read.saturating_sub(c.from.services.read))
+        written: purpose(c.to.all.written.saturating_sub(c.from.all.written), c.to.apps.written.saturating_sub(c.from.apps.written), c.to.services.written.saturating_sub(c.from.services.written))
+        swap_read: if d.swaps_to_disk { .Some(c.to.swapped_in - c.from.swapped_in) } else { .None }
+        swap_written: if d.swaps_to_disk { .Some(c.to.swapped_out - c.from.swapped_out) } else { .None }
+        reread: c.to.reread - c.from.reread
+    })
+}
+
+/// The files are read one after the other, so the parts can come to a little more than the whole.
+priv fn purpose(whole: u64, apps: u64, services: u64) -> Purpose {
+    let a = std.num.min(apps, whole)
+    let s = std.num.min(services, whole - a)
+    Purpose { apps: a, services: s, kernel: whole - a - s }
 }
 
 priv fn Disk.drives(mut d: Disk, now: u64) -> Vec<Drive> needs { std.sys.Fs } {
     let out: Vec<Drive> = []
     let _ = vismon.file.load("/proc/diskstats", mut d.buf)
     let before = std.mem.take(mut d.recent)
+    d.devices.clear()
     for line in vismon.procfs.drives(d.buf) {
+        if !d.is_physical(line.name) { continue }
+        d.devices.push(line.device.clone())
         // An empty card reader is a drive too, but not one worth a line.
-        if !d.is_physical(line.name) || line.count.reads + line.count.writes == 0 { continue }
+        if line.count.reads + line.count.writes == 0 { continue }
         let recent = move before.remove(line.name) ?? vismon.recent.Recent.over(vismon.collector.RATE_S)
         if recent.last() is .Some(last) && went_back(last, line.count) { recent = vismon.recent.Recent.over(vismon.collector.RATE_S) }
         recent.push(now, line.count)

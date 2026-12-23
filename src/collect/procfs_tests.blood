@@ -80,3 +80,17 @@ test "links skips the headings and adds up errors and drops" {
     assert l.len() == 2 && l[0].name == "lo"
     assert l[1] == LinkLine { name: "wlan0", count: LinkCount { down: 7000, up: 900, faults: 15 } }
 }
+
+test "io leaves out pipes and sockets, and io_stat other devices" {
+    assert io(b"rchar: 9\nwchar: 9\nsyscr: 1\nsyscw: 1\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 512\n") == Io { read: 4096, written: 8192, cancelled: 512 }
+    let text = b"7:0 \n259:0 rbytes=100 wbytes=20 rios=1 wios=1 dbytes=7 dios=1\n259:01 rbytes=5 wbytes=5\n8:0 rbytes=3 wbytes=4 rios=1 wios=1 dbytes=0 dios=0\n"
+    assert io_stat(text, ["259:0"]) == Io { read: 100, written: 20 }
+    assert io_stat(text, ["259:0", "8:0", "7:0"]) == Io { read: 103, written: 24 } && io_stat(text, []) == Io {}
+}
+
+test "only swap that isn't on zram can use a drive" {
+    let head = "Filename\tType\tSize\tUsed\tPriority\n"
+    assert !has_disk_swap(std.bytes.of_str(head)) && !has_disk_swap(b"")
+    assert !has_disk_swap(std.bytes.of_str("$head/dev/zram0 partition 9 1 5\n"))
+    assert has_disk_swap(std.bytes.of_str("$head/dev/zram0 partition 9 1 5\n/swapfile file 9 1 5\n"))
+}

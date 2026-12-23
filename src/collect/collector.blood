@@ -20,7 +20,11 @@ pub struct Focus {
     pub page: Page = .Memory
     pub selected: Option<Key> = .None
     pub visible: Vec<Key> = []
+    /// Measure for every page.
+    pub everything: bool = false
 }
+
+priv fn Focus.on(f: Focus, page: Page) -> bool { f.everything || f.page == page }
 
 /// Sizes are KiB.
 @derive(std.Json)
@@ -50,6 +54,8 @@ pub struct Process {
     pub gpu: Option<u64>
     pub gpu_purgeable: u64
     pub vram: u64
+    /// Absent when neither it nor its unit can be read.
+    pub disk: Option<vismon.disk.Use> = .None
     /// `ram` and `swap` leave out shared file pages, because PSS is denied or not read yet.
     pub partial: bool
 }
@@ -105,6 +111,8 @@ pub struct Snapshot {
     pub compositor: Option<u32>
     /// File cache charged to the selected process's unit, in KiB.
     pub unit_cache: Option<u64>
+    /// What the selected process's unit does to the drives, on the Disk page.
+    pub unit_disk: Option<vismon.disk.Unit> = .None
     pub disk: vismon.disk.Machine = vismon.disk.Machine {}
     pub network: vismon.network.Machine = vismon.network.Machine {}
     pub processes: Vec<Process>
@@ -256,7 +264,13 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
         c.zswap_total = machine.zswap
         c.measure_zswap(mut procs)
     }
-    let processes = [p.report() for p in procs]
+    let members = [vismon.units.Member { key: p.key, ppid: p.ppid, cgroup: p.cgroup.clone() } for p in procs]
+    // Drives first, as the rest needs to know which count.
+    c.disk.follow(members, now)
+    let disk = c.disk.machine(now, rescanned)
+    if rescanned || focus.on(.Disk) { c.disk.read(members, now, rescanned) }
+    disk.since = c.disk.since()
+    let processes = [vismon.collector.Process { disk: c.disk.used(p.key), ..p.report() } for p in procs]
     let zswap_attributed: u64 = 0
     for p in processes { zswap_attributed += p.zswap }
     let own: u64 = 0
@@ -265,18 +279,24 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
         if p.own && p.tried.is_some() { own += 1; if p.denied { refused += 1 } }
     }
     let unit_cache: Option<u64> = .None
-    for p in procs { if focus.selected == .Some(p.key) { unit_cache = c.measure_unit_cache(p) } }
+    let unit_disk: Option<vismon.disk.Unit> = .None
+    for p in procs {
+        if focus.selected != .Some(p.key) { continue }
+        let path = p.unit_path() ?? break
+        unit_cache = c.measure_unit_cache(path)
+        if focus.on(.Disk) { unit_disk = c.disk.unit(path, now) }
+    }
     let _ = vismon.file.load("/proc/uptime", mut c.buf)
     let snap = Snapshot {
         at: now
         uptime: vismon.procfs.uptime(c.buf)
-        unit_cache
+        unit_cache, unit_disk
         system: machine
         gpu_attributed: attributed
         zswap_attributed
         sandboxed: refused * 2 > own
         compositor: c.compositor
-        disk: c.disk.machine(now, rescanned)
+        disk
         network: c.network.machine(now, rescanned)
         processes
     }
@@ -295,6 +315,9 @@ priv fn Collector.measure_load(mut c: Collector, mut machine: System) needs { st
     }
     c.load = .Some(l)
 }
+
+/// When a page's processes were last measured.
+pub fn Collector.read_at(c: Collector, page: Page) -> Option<u64> { match page { .Memory => .None, .Disk | .Network => c.disk.read_at() } }
 
 /// Which processes' descriptors to look through.
 @derive(Copy, Eq)
@@ -498,8 +521,8 @@ priv fn Collector.measure_zswap(mut c: Collector, mut procs: Vec<Tracked>) needs
     let own: Vec<(u64, u64)> = [(g.pool, g.held) for g in groups]
     for g in groups {
         // Its figures are also in the nearest group around it, so they come out of that one.
-        let around = parent(g.path)
-        while !around.is_empty() && !((at.get_cloned(around) ?? .None) is .Some(_)) { around = parent(around) }
+        let around = vismon.units.parent(g.path)
+        while !around.is_empty() && !((at.get_cloned(around) ?? .None) is .Some(_)) { around = vismon.units.parent(around) }
         if (at.get_cloned(around) ?? .None) is .Some(k) { own[k] = (own[k].0.saturating_sub(g.pool), own[k].1.saturating_sub(g.held)) }
     }
     for p in mut procs {
@@ -522,24 +545,26 @@ priv fn Collector.group_of(mut c: Collector, path: str, mut groups: Vec<Group>, 
         let held = vismon.procfs.counter(c.buf, b"zswapped") / 1024
         groups.push(Group { path: path.clone(), pool, held })
         .Some(groups.len() - 1)
-    } else { c.group_of(parent(path), mut groups, mut at) }
+    } else { c.group_of(vismon.units.parent(path), mut groups, mut at) }
     at.insert(path.clone(), found)
     found
 }
 
-/// Without `memory.stat`'s `file`, which includes tmpfs: only the cache can be given up.
-priv fn Collector.measure_unit_cache(mut c: Collector, p: Tracked) -> Option<u64> needs { std.sys.Fs } {
-    let at = p.cgroup.find("/${p.unit}") ?? return .None
+/// The cgroup of the process's unit.
+priv fn Tracked.unit_path(p: Tracked) -> Option<str> {
     if p.unit.is_empty() { return .None }
-    let path = p.cgroup[..at + 1 + p.unit.len()]
+    let at = p.cgroup.find("/${p.unit}") ?? return .None
+    .Some(p.cgroup[..at + 1 + p.unit.len()].clone())
+}
+
+/// Without `memory.stat`'s `file`, which includes tmpfs: only the cache can be given up.
+priv fn Collector.measure_unit_cache(mut c: Collector, path: str) -> Option<u64> needs { std.sys.Fs } {
     if !(vismon.file.load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read) { return .None }
     .Some((vismon.procfs.counter(c.buf, b"active_file") + vismon.procfs.counter(c.buf, b"inactive_file")) / 1024)
 }
 
 /// How many seconds ago a process started.
 pub fn Key.age(k: Key, uptime: u64) -> u64 { uptime.saturating_sub(k.start / TICKS_PER_SECOND) }
-
-priv fn parent(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
 
 priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss } }
 

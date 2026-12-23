@@ -1,0 +1,247 @@
+/// What each process does to the drives. The kernel adds a child's whole counters to its parent's when
+/// the parent reaps it, so what was already charged to the child is taken off the parent's next
+/// increases.
+namespace vismon.disk
+
+/// Rates are bytes a second, as for `Drive`.
+@derive(Copy, std.Json)
+pub struct Use {
+    pub read: Option<u64> = .None
+    pub write: Option<u64> = .None
+    /// Since the last reading, for the graph.
+    pub read_now: Option<u64> = .None
+    pub write_now: Option<u64> = .None
+    /// Bytes since it started, with children that have exited.
+    pub total_read: u64 = 0
+    pub total_written: u64 = 0
+    /// Bytes that were never written, because their file was deleted first.
+    pub cancelled: u64 = 0
+    /// Its unit's, because the process itself can't be read.
+    pub partial: bool = false
+}
+
+/// Both ways together.
+pub fn Use.rate(u: Use) -> Option<u64> { if u.read is .Some(r) { .Some(r + (u.write ?? 0)) } else { u.write } }
+
+pub fn Use.add(a: Use, b: Use) -> Use {
+    Use {
+        read: sum([a.read, b.read]), write: sum([a.write, b.write]), read_now: sum([a.read_now, b.read_now]), write_now: sum([a.write_now, b.write_now])
+        total_read: a.total_read + b.total_read, total_written: a.total_written + b.total_written, cancelled: a.cancelled + b.cancelled, partial: a.partial || b.partial
+    }
+}
+
+@derive(Copy)
+priv struct Traffic { read: u64 = 0, written: u64 = 0 }
+
+/// Counters of an exited child that will turn up in its parent's.
+@derive(Copy)
+priv struct Debt { io: vismon.procfs.Io, at: u64 }
+
+const NOTHING: vismon.procfs.Io = vismon.procfs.Io {}
+
+/// A parent that ignores its children never gets their counters.
+const DEBT_NS: u64 = 60_000_000_000
+
+priv struct Account {
+    ppid: u32 = 0
+    /// Its counters at the last reading, absent before the first and while it can't be read.
+    last: Option<vismon.procfs.Io> = .None
+    denied: bool = false
+    /// Started after the reading before its first, so everything it has done is new.
+    is_new: bool
+    owed: Vec<Debt> = []
+    /// What it did itself while it was watched.
+    charged: Traffic = Traffic {}
+    recent: vismon.recent.Recent<Traffic> = vismon.recent.Recent.over(vismon.collector.RATE_S)
+}
+
+/// A cgroup charged to its first process.
+priv struct Charge {
+    /// The kernel's figures for the cgroup and for those inside it with processes, at the last reading.
+    last: Map<str, vismon.procfs.Io> = Map.new()
+    charged: Traffic = Traffic {}
+    recent: vismon.recent.Recent<Traffic> = vismon.recent.Recent.over(vismon.collector.RATE_S)
+    now: Use = Use {}
+}
+
+/// The processes' part of `Disk`.
+struct Processes {
+    accounts: Map<vismon.collector.Key, Account> = Map.new()
+    /// Who had each PID when it was last looked at.
+    pids: Map<u32, vismon.collector.Key> = Map.new()
+    units: Map<str, Charge> = Map.new()
+    /// The unit each first process stands for.
+    leaders: Map<vismon.collector.Key, str> = Map.new()
+    accounting: vismon.units.Accounting = vismon.units.Accounting.of("io.stat")
+    read_at: Option<u64> = .None
+    /// The reading before, if there was one this tick.
+    since: Option<u64> = .None
+}
+
+/// Notes which processes came, went and changed parents. Needed on every tick, to know who reaps a
+/// process that exits before the next reading.
+fn Processes.follow(mut p: Processes, members: Vec<vismon.units.Member>, now: u64) {
+    p.since = .None
+    let gone = std.mem.take(mut p.accounts)
+    for m in members {
+        let a = move gone.remove(m.key) ?? Account { is_new: p.read_at.is_some() }
+        a.ppid = m.ppid
+        p.accounts.insert(m.key, move a)
+    }
+    p.pass_on(move gone, now)
+    p.pids.clear()
+    for m in members { p.pids.insert(m.key.pid, m.key) }
+}
+
+/// Makes the last counters of processes that exited a debt of their parents.
+priv fn Processes.pass_on(mut p: Processes, move gone: Map<vismon.collector.Key, Account>, now: u64) {
+    // A parent that exited too was reaped with what its children had left it.
+    let order = gone.keys()
+    order.sort_by { a, b => b.start.cmp(a.start).then(b.pid.cmp(a.pid)) }
+    for key in order {
+        let a = move gone.remove(key) ?? continue
+        let debts = a.owed.clone()
+        if a.last is .Some(io) && io != NOTHING { debts.push(Debt { io, at: now }) }
+        let up = p.pids.get_cloned(a.ppid) ?? continue
+        if !(gone.modify(up) { mut x => x.owed.append_copy(debts) }) { p.accounts.modify(up) { mut x => x.owed.append_copy(debts) } }
+    }
+}
+
+/// Reads every process that allows it. `retry` tries those that refused as well.
+fn Processes.read(mut p: Processes, members: Vec<vismon.units.Member>, devices: Vec<str>, now: u64, retry: bool, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    if retry { p.accounting.forget() }
+    // A child reaped during this has to be missing from what its parent said before, or found gone
+    // before its parent's counters are settled. So parents are read first, and settled last.
+    let order = [m.key for m in members]
+    order.sort_by { a, b => a.start.cmp(b.start).then(a.pid.cmp(b.pid)) }
+    let got: Vec<(vismon.collector.Key, vismon.procfs.Io)> = []
+    let gone: Map<vismon.collector.Key, Account> = Map.new()
+    for key in order {
+        if !retry && p.refuses(key) { continue }
+        match vismon.file.load("/proc/${key.pid}/io", mut buf) {
+            .Read => got.push((key, vismon.procfs.io(buf)))
+            .Denied => { p.accounts.modify(key) { mut a => a.denied = true; a.last = .None; a.is_new = false } }
+            .Gone => { if move p.accounts.remove(key) is .Some(a) { gone.insert(key, move a) } }
+        }
+    }
+    p.pass_on(move gone, now)
+    let before = p.read_at
+    for g in got { p.accounts.modify(g.0) { mut a => a.settle(g.1, before, now) } }
+    p.measure_units(members, devices, before, now, mut buf)
+    p.since = before
+    p.read_at = .Some(now)
+}
+
+priv fn Processes.refuses(p: Processes, key: vismon.collector.Key) -> bool { if p.accounts.get_view(key) is .Some(a) { a.denied } else { true } }
+
+/// Charges the process for what its counters grew by, less what it owes.
+priv fn Account.settle(mut a: Account, io: vismon.procfs.Io, before: Option<u64>, now: u64) {
+    let from = a.last ?? (if a.is_new { NOTHING } else { io })
+    if a.is_new && a.last.is_none() && before is .Some(at) { a.recent.push(at, a.charged) }
+    let grown = less(io, from)
+    a.owed.retain { d => now - d.at < DEBT_NS }
+    for d in mut a.owed {
+        let paid = least(d.io, grown)
+        d.io = less(d.io, paid)
+        grown = less(grown, paid)
+    }
+    a.owed.retain { d => d.io != NOTHING }
+    a.charged.read += grown.read
+    a.charged.written += grown.written.saturating_sub(grown.cancelled)
+    a.recent.push(now, a.charged)
+    a.last = .Some(io)
+    a.denied = false
+}
+
+priv fn less(a: vismon.procfs.Io, b: vismon.procfs.Io) -> vismon.procfs.Io {
+    vismon.procfs.Io { read: a.read.saturating_sub(b.read), written: a.written.saturating_sub(b.written), cancelled: a.cancelled.saturating_sub(b.cancelled) }
+}
+
+priv fn least(a: vismon.procfs.Io, b: vismon.procfs.Io) -> vismon.procfs.Io {
+    vismon.procfs.Io { read: std.num.min(a.read, b.read), written: std.num.min(a.written, b.written), cancelled: std.num.min(a.cancelled, b.cancelled) }
+}
+
+/// Applies the unit rule to cgroups in which every process refuses.
+priv fn Processes.measure_units(mut p: Processes, members: Vec<vismon.units.Member>, devices: Vec<str>, since: Option<u64>, now: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let readable: Set<str> = Set.new()
+    for i in 0..members.len() {
+        let at = p.accounting.at(members[i].cgroup)
+        if at.is_empty() { continue }
+        if !p.refuses(members[i].key) { readable.insert(at.clone()) }
+        if !(groups.modify(at) { mut g => g.push(i) }) { groups.insert(move at, [i]) }
+    }
+    let inside: Map<str, Vec<str>> = Map.new()
+    for path in groups.keys() {
+        let up = vismon.units.around(groups, path) ?? continue
+        if !(inside.modify(up) { mut x => x.push(path.clone()) }) { inside.insert(move up, [path.clone()]) }
+    }
+    let before = std.mem.take(mut p.units)
+    p.leaders.clear()
+    for path in groups.keys() {
+        if readable.contains(path) { continue }
+        let figures: Map<str, vismon.procfs.Io> = Map.new()
+        let parts = inside.get_cloned(path) ?? []
+        parts.push(path.clone())
+        for x in parts {
+            if vismon.file.load("${vismon.units.directory(x)}/io.stat", mut buf) is .Read { figures.insert(x.clone(), vismon.procfs.io_stat(buf, devices)) }
+        }
+        if !figures.contains(path) { continue }
+        let group = groups.get_cloned(path) ?? continue
+        let is_new = true
+        for i in group { if p.accounts.get_view(members[i].key) is .Some(a) && !a.is_new { is_new = false } }
+        let u = move before.remove(path) ?? Charge {}
+        u.settle(path, move figures, if is_new { since } else { .None }, now)
+        p.leaders.insert(members[vismon.units.first(members, group)].key, path.clone())
+        p.units.insert(path.clone(), move u)
+    }
+}
+
+/// Charges the unit for what its cgroup's figures grew by, less what those inside it grew by.
+/// `born` is set when it started since then, so that all of its figures are new.
+priv fn Charge.settle(mut u: Charge, path: str, move figures: Map<str, vismon.procfs.Io>, born: Option<u64>, now: u64) {
+    let whole = figures.get_cloned(path) ?? return ()
+    if u.last.is_empty() {
+        if born is .Some(at) { u.recent.push(at, u.charged) } else { u.last.insert(path.clone(), whole) }
+    }
+    let grown = growth(whole, u.last.get_cloned(path))
+    let own = whole
+    for (inner, io) in figures.entries() {
+        if inner == path { continue }
+        own = less(own, io)
+        grown = less(grown, growth(io, u.last.get_cloned(inner)))
+    }
+    u.charged.read += grown.read
+    u.charged.written += grown.written
+    u.recent.push(now, u.charged)
+    u.now = Use { total_read: own.read, total_written: own.written, partial: true, ..rates(u.recent) }
+    u.last = move figures
+}
+
+/// A cgroup that was made again counts from zero.
+priv fn growth(io: vismon.procfs.Io, last: Option<vismon.procfs.Io>) -> vismon.procfs.Io {
+    let from = last ?? return io
+    if io.read < from.read || io.written < from.written { io } else { less(io, from) }
+}
+
+priv fn rates(recent: vismon.recent.Recent<Traffic>) -> Use {
+    let u = Use {}
+    if recent.change() is .Some(c) {
+        u.read = .Some(vismon.recent.per_second(c.to.read - c.from.read, c.ns))
+        u.write = .Some(vismon.recent.per_second(c.to.written - c.from.written, c.ns))
+    }
+    if recent.latest() is .Some(c) {
+        u.read_now = .Some(vismon.recent.per_second(c.to.read - c.from.read, c.ns))
+        u.write_now = .Some(vismon.recent.per_second(c.to.written - c.from.written, c.ns))
+    }
+    u
+}
+
+/// What a process did, or its unit if it stands for that. Nothing when neither is known.
+fn Processes.used(p: Processes, key: vismon.collector.Key) -> Option<Use> {
+    if p.accounts.get_view(key) is .Some(a) && a.last is .Some(io) {
+        return .Some(Use { total_read: io.read, total_written: io.written.saturating_sub(io.cancelled), cancelled: io.cancelled, ..rates(a.recent) })
+    }
+    let path = p.leaders.get_cloned(key)?
+    if p.units.get_view(path) is .Some(u) { .Some(u.now) } else { .None }
+}

@@ -19,6 +19,8 @@ pub struct Choice {
     pub group: Group = .App
     pub rollup: bool = true
     pub sort: Column = .InRam
+    /// The figure to give for hidden descendants.
+    pub headline: Column = .InRam
     pub descending: bool = true
     pub filter: str = ""
     pub expanded: Set<vismon.collector.Key> = Set.new()
@@ -37,6 +39,8 @@ pub struct Usage {
     pub partial: bool = false
     /// Major page faults a second.
     pub faults: Option<f64> = .None
+    /// Absent when no process in the sum lets it be read.
+    pub disk: Option<vismon.disk.Use> = .None
 }
 
 pub fn Usage.in_ram(u: Usage) -> u64 { u.ram + (u.gpu ?? 0) + u.zswap }
@@ -54,7 +58,7 @@ pub struct Row {
     pub usage: Usage
     /// Living descendants.
     pub below: u64
-    /// In RAM of descendants this row neither shows nor adds up, when rollup is off.
+    /// The headline figure of descendants this row neither shows nor adds up, when rollup is off.
     pub hidden: Option<u64>
     /// The parent's own share, listed among its children when rollup is on.
     pub is_self: bool
@@ -154,7 +158,7 @@ pub fn Forest.rows(f: Forest, procs: Vec<vismon.collector.Process>, choice: Choi
             key, process: i, depth, branch
             usage: shown(n, choice.rollup)
             below: n.below
-            hidden: if !choice.rollup && branch is .Closed { .Some(n.total.in_ram() - n.own.in_ram()) } else { .None }
+            hidden: if !choice.rollup && branch is .Closed { .Some(((n.total.value(choice.headline) ?? 0.0) - (n.own.value(choice.headline) ?? 0.0)).to_u64()) } else { .None }
             is_self: false
             dimmed: !matched[i]
         }
@@ -171,18 +175,20 @@ pub fn Forest.rows(f: Forest, procs: Vec<vismon.collector.Process>, choice: Choi
 /// Pushes siblings so that they pop in the order they're shown: the one they had, then by the
 /// chosen column, then by PID.
 priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<vismon.collector.Process>, choice: Choice, mut order: Order, mut stack: Vec<(u64, u64)>) {
-    let sorted: Vec<(u64, u64)> = [(order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, i) for i in siblings]
+    let sorted = [Sibling { process: i, rank: order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, figure: shown(f.nodes[i], choice.rollup).value(choice.sort) } for i in siblings]
     sorted.sort_by { x, y =>
-        let i = x.1
-        let j = y.1
-        let by = if choice.sort is .Name { std.text.lower(procs[i].name).cmp(std.text.lower(procs[j].name)) } else {
-            compare(shown(f.nodes[i], choice.rollup), shown(f.nodes[j], choice.rollup), choice.sort)
-        }
-        x.0.cmp(y.0).then(if choice.descending { by.reverse() } else { by }).then(procs[i].key.pid.cmp(procs[j].key.pid))
+        let p = procs[x.process]
+        let q = procs[y.process]
+        let by = if choice.sort is .Name { std.text.lower(p.name).cmp(std.text.lower(q.name)) } else { compare(x.figure, y.figure) }
+        x.rank.cmp(y.rank).then(if choice.descending { by.reverse() } else { by }).then(p.key.pid.cmp(q.key.pid))
     }
-    for s in sorted { if s.0 == std.u64.MAX { order.rank.insert(procs[s.1].key, order.rank.len()) } }
-    for at in 0..sorted.len() { stack.push((sorted[sorted.len() - 1 - at].1, depth)) }
+    for s in sorted { if s.rank == std.u64.MAX { order.rank.insert(procs[s.process].key, order.rank.len()) } }
+    for at in 0..sorted.len() { stack.push((sorted[sorted.len() - 1 - at].process, depth)) }
 }
+
+/// `figure` is the chosen column's.
+@derive(Copy)
+priv struct Sibling { process: u64, rank: u64, figure: Option<f64> }
 
 /// Processes that start whole sessions: init, the user's service manager, and the compositor with
 /// whatever launched it. Everything else would be under them, so their children are top-level.
@@ -248,7 +254,7 @@ pub fn holds_session(snap: vismon.collector.Snapshot, process: u64) -> bool {
 priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
-        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults }
+        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults, disk: p.disk }
         nodes.push(Node { own, total: own })
     }
     for i in 0..procs.len() {
@@ -269,6 +275,7 @@ priv fn add(a: Usage, b: Usage) -> Usage {
         swap: a.swap + b.swap
         partial: a.partial || b.partial
         faults: sum(a.faults, b.faults)
+        disk: if a.disk is .Some(x) && b.disk is .Some(y) { .Some(x.add(y)) } else if a.disk.is_some() { a.disk } else { b.disk }
     }
 }
 
@@ -281,20 +288,30 @@ priv fn matches(p: vismon.collector.Process, needle: str) -> bool {
 
 priv fn shown(n: Node, rollup: bool) -> Usage { if rollup { n.total } else { n.own } }
 
-priv fn compare(a: Usage, b: Usage, by: Column) -> std.Ordering {
+/// A column's figure, as a number that sorts.
+priv fn Usage.value(u: Usage, by: Column) -> Option<f64> {
     match by {
-        .Cpu => order(a.cpu, b.cpu)
-        .Faults => order(a.faults, b.faults)
-        .Ram => a.ram.cmp(b.ram)
-        .Gpu => (a.gpu ?? 0).cmp(b.gpu ?? 0)
-        .Zswap => a.zswap.cmp(b.zswap)
-        .Swap => a.swap.cmp(b.swap)
-        .InRam | .Name => a.in_ram().cmp(b.in_ram())
-        _ => .Equal
+        .Cpu => u.cpu
+        .Faults => u.faults
+        .Ram => .Some(u.ram.to_f64())
+        .Gpu => .Some((u.gpu ?? 0).to_f64())
+        .Zswap => .Some(u.zswap.to_f64())
+        .Swap => .Some(u.swap.to_f64())
+        .InRam | .Name => .Some(u.in_ram().to_f64())
+        .Disk => known(u.disk) { d => d.rate() }
+        .Read => known(u.disk) { d => d.read }
+        .Write => known(u.disk) { d => d.write }
+        .TotalRead => known(u.disk) { d => .Some(d.total_read) }
+        .TotalWritten => known(u.disk) { d => .Some(d.total_written) }
+        _ => .None
     }
 }
 
-priv fn order(a: Option<f64>, b: Option<f64>) -> std.Ordering {
+priv fn known<T>(use: Option<T>, pick: |T| -> Option<u64>) -> Option<f64> {
+    if use is .Some(u) && pick(u) is .Some(n) { .Some(n.to_f64()) } else { .None }
+}
+
+priv fn compare(a: Option<f64>, b: Option<f64>) -> std.Ordering {
     // Unknown comes after none.
     let x = a ?? -1.0
     let y = b ?? -1.0

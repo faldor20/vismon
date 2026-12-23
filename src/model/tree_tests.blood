@@ -1,6 +1,6 @@
 namespace vismon.tree
 
-priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None }
+priv struct Fake { pid: u32, ppid: u32 = 1, start: u64 = 0, name: str = "app", command: str = "", exe: str = "", app: bool = false, ram: u64 = 100, gpu: Option<u64> = .Some(0), swap: u64 = 0, zswap: u64 = 0, cpu: Option<f64> = .None, disk: Option<vismon.disk.Use> = .None }
 
 priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snapshot {
     let processes: Vec<vismon.collector.Process> = []
@@ -8,7 +8,7 @@ priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snap
         processes.push(vismon.collector.Process {
             key: vismon.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
             ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, own: true, threads: 1
-            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none()
+            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none(), disk: f.disk
         })
     }
     vismon.collector.Snapshot {
@@ -108,6 +108,22 @@ test "sums skip what's unknown and carry the partial mark" {
     assert r[0].usage.swap == 3 && r[0].usage.zswap == 1 && r[0].usage.in_ram() == 208
     assert r[0].usage.partial
     assert r[1].usage.gpu.is_none()
+}
+
+test "disk use adds up over what can be read, and what can't sorts after what does nothing" {
+    let s = snap([
+        Fake { pid: 10 }
+        Fake { pid: 11, ppid: 10, disk: .Some(vismon.disk.Use { read: .Some(3), write: .Some(4), total_read: 30, total_written: 40 }) }
+        Fake { pid: 12, ppid: 10, disk: .Some(vismon.disk.Use { write: .Some(1), total_written: 5, partial: true }) }
+        Fake { pid: 20, disk: .Some(vismon.disk.Use { read: .Some(0), write: .Some(0) }) }, Fake { pid: 30 }
+    ], .None)
+    let order = Order {}
+    let r = arrange(s, Choice { sort: .Disk }, mut order, false)
+    assert [x.key.pid for x in r] == [10, 20, 30]
+    assert r[0].usage.disk is .Some(d) && d.rate() == .Some(8) && d.read == .Some(3) && d.total_read == 30 && d.total_written == 45 && d.partial
+    assert r[2].usage.disk.is_none()
+    let apart = arrange(s, Choice { sort: .Disk, headline: .Disk, rollup: false }, mut order, false)
+    assert [x.key.pid for x in apart] == [20, 10, 30] && apart[1].hidden == .Some(8)
 }
 
 priv fn ten_first(s: vismon.collector.Snapshot, sort: Column, descending: bool) -> bool { see(s, Choice { sort, descending }).starts_with("10") }

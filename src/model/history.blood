@@ -17,6 +17,7 @@ pub struct Step {
     pub peak_cpu: f64
     pub peak_in_ram: u64
     pub rates: Rates = Rates {}
+    pub peak_rates: Rates = Rates {}
 }
 
 /// Traffic in bytes a second, each absent where it isn't known.
@@ -52,10 +53,17 @@ priv fn Ring.at<T: std.Copy>(r: Ring<T>, n: u64) -> Option<T> {
     if n < r.oldest() || n >= r.next { .None } else { .Some(r.items[(n - r.first) % r.cap]) }
 }
 
+priv fn Ring.set<T: std.Copy>(mut r: Ring<T>, n: u64, move x: T) { r.items[(n - r.first) % r.cap] = move x }
+
 /// About a hundred thousand of these are kept, so they are packed: CPU in thousandths of a percent,
 /// sizes in KiB, and the largest value standing for unknown.
 @derive(Copy)
-priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32 }
+priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32, rates: Packed = Packed {} }
+
+@derive(Copy)
+priv struct Packed { read: u32 = NO_RATE, write: u32 = NO_RATE, down: u32 = NO_RATE, up: u32 = NO_RATE }
+
+priv fn Packed.unpack(p: Packed) -> Rates { Rates { read: unpack_rate(p.read), write: unpack_rate(p.write), down: unpack_rate(p.down), up: unpack_rate(p.up) } }
 
 const NO_GPU: u32 = std.u32.MAX
 const NO_CPU: u32 = std.u32.MAX
@@ -93,7 +101,7 @@ priv fn unpack(s: Sample) -> vismon.tree.Usage {
 
 /// `usage` is the average.
 @derive(Copy)
-priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u32 }
+priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u32, peak_rates: Packed }
 
 priv struct Series { ticks: Ring<Sample>, minutes: Ring<Minute> }
 
@@ -127,6 +135,8 @@ pub struct History {
     priv began: u64 = 0
     /// The first tick of the minute that hasn't ended.
     priv minute_from: u64 = 0
+    /// Whether processes' disk use has ever been read over some time. It isn't on every tick.
+    priv reads_disk: bool = false
 }
 
 pub fn History.new() -> History { History {} }
@@ -143,16 +153,38 @@ pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: v
     for i in 0..snap.processes.len() {
         let key = snap.processes[i].key
         let t = if move before.remove(key) is .Some(old) { move old } else { Track { own: h.series(tick), total: h.series(tick) } }
-        t.own.ticks.push(pack(forest.own(i)))
+        let own = forest.own(i)
+        t.own.ticks.push(pack(own))
         if forest.below(i) > 0 && !t.has_total() { t.total = h.series(tick) }
         if forest.below(i) > 0 || t.has_total() { t.total.ticks.push(pack(forest.total(i))) }
+        if snap.disk.since is .Some(since) {
+            h.fill(mut t.own, since) { mut r => put(own.disk, mut r) }
+            h.fill(mut t.total, since) { mut r => put(forest.total(i).disk, mut r) }
+        }
         h.tracks.insert(key, move t)
     }
     if keep is .Some(key) && !h.tracks.contains(key) {
         if move before.remove(key) is .Some(old) { h.tracks.insert(key, move old) }
     }
 
-    if snap.at - h.minute_began() >= MINUTE_NS { h.end_minute() }
+    // A minute can only be summed up once the readings that cover it are in.
+    h.reads_disk = h.reads_disk || snap.disk.since.is_some()
+    let waiting = h.reads_disk && snap.disk.since.is_none()
+    if snap.at - h.minute_began() >= MINUTE_NS && !waiting { h.end_minute() }
+}
+
+priv fn put(use: Option<vismon.disk.Use>, mut r: Packed) {
+    if use is .Some(d) { r.read = pack_rate(d.read_now); r.write = pack_rate(d.write_now) }
+}
+
+/// Changes the rates of every tick that ended after `since`. Processes aren't read on every tick, and
+/// a reading covers the ones since the last.
+priv fn History.fill(h: History, mut s: Series, since: u64, change: |mut Packed|) {
+    let n = h.ticks.next
+    while n > s.ticks.oldest() && (h.ticks.at(n - 1) ?? 0) > since {
+        n -= 1
+        if s.ticks.at(n) is .Some(x) { change(mut x.rates); s.ticks.set(n, x) }
+    }
 }
 
 /// Adds a tick to every graph in `rings`, and starts one for each new name. One that's missing from
@@ -195,6 +227,10 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
     let cpu_for: u64 = 0
     let peak_in_ram: u64 = 0
     let peak_cpu: u32 = 0
+    let read = Mean {}
+    let write = Mean {}
+    let down = Mean {}
+    let up = Mean {}
     for n in h.minute_from..h.ticks.next {
         let x = s.ticks.at(n) ?? continue
         let ms = std.num.max(h.lasted(n) / MILLISECOND, 1)
@@ -205,15 +241,34 @@ priv fn History.summary(h: History, s: Series) -> Option<Minute> {
         if x.gpu != NO_GPU { gpu += x.gpu.to_u64() * ms; gpu_for += ms }
         if x.cpu != NO_CPU { cpu += x.cpu.to_u64() * ms; cpu_for += ms; peak_cpu = std.num.max(peak_cpu, x.cpu) }
         peak_in_ram = std.num.max(peak_in_ram, unpack(x).in_ram())
+        read.add(x.rates.read, ms)
+        write.add(x.rates.write, ms)
+        down.add(x.rates.down, ms)
+        up.add(x.rates.up, ms)
     }
     if all == 0 { return .None }
     let usage = Sample {
         ram: (ram / all).to_u32(), zswap: (zswap / all).to_u32(), swap: (swap / all).to_u32()
         gpu: if gpu_for == 0 { NO_GPU } else { (gpu / gpu_for).to_u32() }
         cpu: if cpu_for == 0 { NO_CPU } else { ((cpu + cpu_for / 2) / cpu_for).to_u32() }
+        rates: Packed { read: read.average(), write: write.average(), down: down.average(), up: up.average() }
     }
-    .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu })
+    .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu, peak_rates: Packed { read: read.top(), write: write.top(), down: down.top(), up: up.top() } })
 }
+
+/// Packed rates averaged by time, over the time they are known for.
+@derive(Copy)
+priv struct Mean { sum: u64 = 0, ms: u64 = 0, most: u32 = 0 }
+
+priv fn Mean.add(mut m: Mean, rate: u32, ms: u64) {
+    if rate == NO_RATE { return () }
+    m.sum += rate.to_u64() * ms
+    m.ms += ms
+    m.most = std.num.max(m.most, rate)
+}
+
+priv fn Mean.average(m: Mean) -> u32 { if m.ms == 0 { NO_RATE } else { ((m.sum + m.ms - 1) / m.ms).to_u32() } }
+priv fn Mean.top(m: Mean) -> u32 { if m.ms == 0 { NO_RATE } else { m.most } }
 
 /// How long before the end of tick `n` the one before it ended.
 priv fn History.lasted(h: History, n: u64) -> u64 {
@@ -248,8 +303,10 @@ pub fn History.steps(h: History, key: vismon.collector.Key, total: bool, range: 
     }
     for n in h.ticks.oldest()..h.ticks.next {
         let to = h.ticks.at(n) ?? continue
-        let usage = unpack(t.tick(n, total) ?? continue)
-        if to > since { out.push(Step { from: to - h.lasted(n), to, usage, peak_cpu: usage.cpu ?? 0.0, peak_in_ram: usage.in_ram() }) }
+        let x = t.tick(n, total) ?? continue
+        let usage = unpack(x)
+        let rates = x.rates.unpack()
+        if to > since { out.push(Step { from: to - h.lasted(n), to, usage, peak_cpu: usage.cpu ?? 0.0, peak_in_ram: usage.in_ram(), rates, peak_rates: rates }) }
     }
     move out
 }
@@ -293,5 +350,5 @@ priv fn History.metered(h: History, r: Ring<Pair>) -> Vec<Step> {
 }
 
 priv fn step(m: Minute, from: u64, to: u64) -> Step {
-    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 1000.0, peak_in_ram: m.peak_in_ram.to_u64() }
+    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 1000.0, peak_in_ram: m.peak_in_ram.to_u64(), rates: m.usage.rates.unpack(), peak_rates: m.peak_rates.unpack() }
 }
