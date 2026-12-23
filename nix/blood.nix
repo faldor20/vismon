@@ -5,10 +5,10 @@ rec {
   # Blood has no Nix package, so this is the release its installer downloads.
   toolchain = pkgs.stdenv.mkDerivation rec {
     pname = "blood";
-    version = "0.0.19";
+    version = "0.0.20";
     src = pkgs.fetchurl {
       url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
-      hash = "sha256-HtnBoi8mpd4EkBoM0qxOXchvx03BFRIx0wzAH4ihucg=";
+      hash = "sha256-hMVuuvkEPev7NG7LHhRjv+WPla1TOITysmuJDX19kcc=";
     };
     sourceRoot = ".";
     # The compiler refuses its own standard library if the binary has been changed in any
@@ -79,6 +79,6 @@ rec {
     installPhase = "rm -rf $TMPDIR/.cache/blood/pkgs/git; cp -r $TMPDIR/.cache/blood/pkgs $out";
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-ktvRHfSEugpydJ4ExyYzQTW6J7tAsom6QHfVx0oV8mc=";
+    outputHash = "sha256-LVmKQ6hF3KSXu6Hn/ahMtAggWtORCDNQ43QLnlMEvbY=";
   };
 }

@@ -51,7 +51,7 @@ Don't make its `nixpkgs` follow yours: that changes the build, so the cache no l
 ## Develop
 
 ```sh
-nix develop        # needs Blood 0.0.19 in ~/.blood
+nix develop        # needs Blood 0.0.20 in ~/.blood
 blood test
 nix build          # needs only Nix
 nix build .#portable
