@@ -1,8 +1,14 @@
 <img src="assets/icon/256.png" width="128" alt="">
 
-# vismon
+# Viscera monitor AKA "Vismon"
 
-A small process monitor for Linux that accounts for all memory: RAM, GPU buffers and swap, per process and grouped by app. It is short for viscera monitor. [SPEC.md](SPEC.md) explains what is measured and how.
+A tool to get a proper look at the guts of your linux system, written in the Blood programming language.
+
+Vismon accounts for all memory: RAM, GPU buffers and swap, and compressed zswap, per process and grouped by app.
+
+We aim to provide a much clearer view of the memory your applications are using, including: Normal ram, Disk swap, compressed ram swap from zswap and unified memory that has been taken by the gpu (Modern integrated graphics share system memory with the gpu memory and most system monitors don't make this usage clear at all)
+
+[SPEC.md](SPEC.md) explains what is measured and how.
 
 ![The vismon window: a bar of what fills RAM, a table of apps, and graphs for the selected one](docs/screenshot.png)
 
