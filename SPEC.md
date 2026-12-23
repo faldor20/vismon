@@ -461,7 +461,7 @@ The milestone 0 spike on fake data, in a headless sway at 1.5 scale, measured:
 | CPU, visible, 2 s refresh | 0.2–0.25% of one core | 3% |
 | CPU, hidden | 0.1% of one core | 1% |
 
-Window buffers are part of the GPU figures. One-hour PSS and start time are not measured yet.
+Window buffers are part of the GPU figures.
 
 The app at milestone 2, on about 250 real user processes in the same headless setup at 1100×700:
 
@@ -483,7 +483,22 @@ At milestone 4, with everything combined and on about 265 processes, over 2 minu
 
 With icons and the machine's CPU graph, on about 340 processes: 1.17% focused over 2 minutes, 0.38% hidden over 3 minutes. PSS was 47 MB after 7 minutes, and GPU 74–94 MiB.
 
-At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s. The one-hour run has not been done.
+At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s.
+
+At milestone 8, on about 360 processes, the version from before pages and one instance per page ran side by side for 5 minutes, while the kernel was reclaiming about 9,000 pages/s:
+
+| Shown | CPU, focused, 2 s | Added | CPU, hidden | PSS | GPU |
+|---|---|---|---|---|---|
+| Before pages | 1.09% | | 0.29% | 31 MB | 94 MiB |
+| Before pages, pane open | 1.05% | | 0.33% | 40 MB | 94 MiB |
+| Memory | 1.16% | 0.07% | 0.41% | 35 MB | 94 MiB |
+| Disk | 1.38% | 0.29% | 0.42% | 44 MB | 94 MiB |
+| Network | 1.46% | 0.37% | 0.47% | 36 MB | 94 MiB |
+| Network, all traffic, pane open | 1.60% | 0.55% | 0.49% | 56 MB | 94 MiB |
+
+The collector causes nearly all of what is added. In a shorter comparison without reclaim, the UI took 0.17% with and without the list of connections.
+
+In a one-hour run on the Network page with the pane open, PSS was 38–43 MB at every 10-minute reading and 40 MB at the end, GPU 94 MiB, and CPU 1.3–1.7%. Hidden afterwards, it used 0.32%. PSS leaves out what was swapped, which wasn't recorded. The 6-hour buffers were a sixth full; the rest can add about 25 KB per series. Start time has not been measured since milestone 2.
 
 ## Milestones
 
@@ -492,7 +507,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 2. **Table.** System bar, columns, sorting, filter, Parent grouping and rollup. Done.
 2a. **App grouping.** App detection, and App mode as the table's grouping. Done.
 3. **Detail pane.** History, graphs, Self/Total, Quit and Kill. Done.
-4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake. Done, except the one-hour run.
+4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake. Done.
 
 5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
 6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane. Done.
@@ -522,3 +537,5 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 - A connection held by a parent and its child is counted once.
 - vismon opens no network connection of its own.
 - Switching pages keeps the selection, filter and expanded rows, and shows data at once.
+
+The last nine, from the drive's rates on, passed on the reference machine during milestones 6 to 8. The sum shown with All was checked by unit test, from the external and local figures of one real process.
