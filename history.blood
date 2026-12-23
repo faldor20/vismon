@@ -1,0 +1,217 @@
+/// What each living process used over the last 6 hours. Every tick is kept for 10 minutes, then only
+/// a summary of each minute.
+namespace memscope.history
+
+@derive(Copy, Eq)
+pub enum Range { Minute, TenMinutes, SixHours }
+
+pub fn Range.span(r: Range) -> u64 { match r { .Minute => 60 * SECOND, .TenMinutes => 600 * SECOND, .SixHours => 21_600 * SECOND } }
+
+/// One step of a graph: what was used from `from` to `to`, in the collector's clock. Sizes are KiB.
+@derive(Copy)
+pub struct Step {
+    pub from: u64
+    pub to: u64
+    pub usage: memscope.tree.Usage
+    /// The most seen at once during the step.
+    pub peak_cpu: f64
+    pub peak_in_ram: u64
+}
+
+const SECOND: u64 = 1_000_000_000
+const MILLISECOND: u64 = 1_000_000
+const MINUTE_NS: u64 = 60 * SECOND
+/// 10 minutes of samples 2 s apart, with a few spare for the extra ones taken at the start and when
+/// the window gains focus.
+const TICKS: u64 = 310
+const MINUTES: u64 = 360
+
+/// The last `cap` of a sequence of items, each known by its position in the whole sequence.
+priv struct Ring<T> { items: Vec<T> = [], first: u64, next: u64, cap: u64 }
+
+priv fn ring<T>(at: u64, cap: u64) -> Ring<T> { Ring { first: at, next: at, cap } }
+
+priv fn Ring.push<T: std.Copy>(mut r: Ring<T>, move x: T) {
+    if r.items.len() < r.cap { r.items.push(move x) } else { r.items[(r.next - r.first) % r.cap] = move x }
+    r.next += 1
+}
+
+priv fn Ring.oldest<T: std.Copy>(r: Ring<T>) -> u64 { r.next - r.items.len() }
+
+priv fn Ring.at<T: std.Copy>(r: Ring<T>, n: u64) -> Option<T> {
+    if n < r.oldest() || n >= r.next { .None } else { .Some(r.items[(n - r.first) % r.cap]) }
+}
+
+/// About a hundred thousand of these are kept, so they are packed: CPU in tenths of a percent, sizes
+/// in KiB, and the largest value standing for unknown.
+@derive(Copy)
+priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u16 }
+
+const NO_GPU: u32 = std.u32.MAX
+const NO_CPU: u16 = std.u16.MAX
+
+priv fn pack(u: memscope.tree.Usage) -> Sample {
+    Sample {
+        ram: narrow(u.ram), zswap: narrow(u.zswap), swap: narrow(u.swap)
+        gpu: if u.gpu is .Some(x) { narrow(x) } else { NO_GPU }
+        cpu: if u.cpu is .Some(x) { std.num.min((x * 10.0 + 0.5).to_u64(), 65_534).to_u16() } else { NO_CPU }
+    }
+}
+
+priv fn narrow(kib: u64) -> u32 { std.num.min(kib, 4_294_967_294).to_u32() }
+
+priv fn unpack(s: Sample) -> memscope.tree.Usage {
+    memscope.tree.Usage {
+        ram: s.ram.to_u64(), zswap: s.zswap.to_u64(), swap: s.swap.to_u64()
+        gpu: if s.gpu == NO_GPU { .None } else { .Some(s.gpu.to_u64()) }
+        cpu: if s.cpu == NO_CPU { .None } else { .Some(s.cpu.to_f64() / 10.0) }
+    }
+}
+
+/// `usage` is the average.
+@derive(Copy)
+priv struct Minute { usage: Sample, peak_in_ram: u32, peak_cpu: u16 }
+
+priv struct Series { ticks: Ring<Sample>, minutes: Ring<Minute> }
+
+priv struct Track {
+    own: Series
+    /// Its descendants included. Empty until it first has any.
+    total: Series
+}
+
+priv fn Track.has_total(t: Track) -> bool { !t.total.ticks.items.is_empty() }
+
+priv fn Track.tick(t: Track, n: u64, total: bool) -> Option<Sample> {
+    if total && t.total.ticks.at(n) is .Some(s) { .Some(s) } else { t.own.ticks.at(n) }
+}
+
+priv fn Track.minute(t: Track, n: u64, total: bool) -> Option<Minute> {
+    if total && t.total.minutes.at(n) is .Some(m) { .Some(m) } else { t.own.minutes.at(n) }
+}
+
+pub struct History {
+    priv tracks: Map<memscope.collector.Key, Track> = Map.new()
+    /// When each tick and each minute ended.
+    priv ticks: Ring<u64> = ring(0, TICKS)
+    priv minutes: Ring<u64> = ring(0, MINUTES)
+    /// The end of the first tick.
+    priv began: u64 = 0
+    /// The first tick of the minute that hasn't ended.
+    priv minute_from: u64 = 0
+}
+
+pub fn History.new() -> History { History {} }
+
+/// Adds a snapshot. Processes that have exited are forgotten, except `keep`.
+pub fn History.record(mut h: History, snap: memscope.collector.Snapshot, forest: memscope.tree.Forest, keep: Option<memscope.collector.Key>) {
+    let tick = h.ticks.next
+    if tick == 0 { h.began = snap.at }
+    h.ticks.push(snap.at)
+    let before = std.mem.take(mut h.tracks)
+    for i in 0..snap.processes.len() {
+        let key = snap.processes[i].key
+        let t = if move before.remove(key) is .Some(old) { move old } else { Track { own: h.series(tick), total: h.series(tick) } }
+        t.own.ticks.push(pack(forest.own(i)))
+        if forest.below(i) > 0 && !t.has_total() { t.total = h.series(tick) }
+        if forest.below(i) > 0 || t.has_total() { t.total.ticks.push(pack(forest.total(i))) }
+        h.tracks.insert(key, move t)
+    }
+    if keep is .Some(key) && !h.tracks.contains(key) {
+        if move before.remove(key) is .Some(old) { h.tracks.insert(key, move old) }
+    }
+
+    if snap.at - h.minute_began() >= MINUTE_NS { h.end_minute() }
+}
+
+priv fn History.series(h: History, tick: u64) -> Series { Series { ticks: ring(tick, TICKS), minutes: ring(h.minutes.next, MINUTES) } }
+
+priv fn History.end_minute(mut h: History) {
+    let tracks = std.mem.take(mut h.tracks)
+    tracks.for_each_mut { _, mut t =>
+        if h.summary(t.own) is .Some(m) { t.own.minutes.push(m) }
+        if h.summary(t.total) is .Some(m) { t.total.minutes.push(m) }
+    }
+    h.tracks = move tracks
+    h.minutes.push(h.ticks.at(h.ticks.next - 1) ?? 0)
+    h.minute_from = h.ticks.next
+}
+
+/// When the minute that hasn't ended began.
+priv fn History.minute_began(h: History) -> u64 { h.minutes.at(h.minutes.next.saturating_sub(1)) ?? h.began }
+
+/// Averages the minute that hasn't ended, or nothing when the process exited before it. Ticks count
+/// by how long they lasted, as the interval changes with the window's focus.
+priv fn History.summary(h: History, s: Series) -> Option<Minute> {
+    let all: u64 = 0
+    let ram: u64 = 0
+    let zswap: u64 = 0
+    let swap: u64 = 0
+    let gpu: u64 = 0
+    let gpu_for: u64 = 0
+    let cpu: u64 = 0
+    let cpu_for: u64 = 0
+    let peak_in_ram: u64 = 0
+    let peak_cpu: u16 = 0
+    for n in h.minute_from..h.ticks.next {
+        let x = s.ticks.at(n) ?? continue
+        let ms = std.num.max(h.lasted(n) / MILLISECOND, 1)
+        all += ms
+        ram += x.ram.to_u64() * ms
+        zswap += x.zswap.to_u64() * ms
+        swap += x.swap.to_u64() * ms
+        if x.gpu != NO_GPU { gpu += x.gpu.to_u64() * ms; gpu_for += ms }
+        if x.cpu != NO_CPU { cpu += x.cpu.to_u64() * ms; cpu_for += ms; peak_cpu = std.num.max(peak_cpu, x.cpu) }
+        peak_in_ram = std.num.max(peak_in_ram, unpack(x).in_ram())
+    }
+    if all == 0 { return .None }
+    let usage = Sample {
+        ram: (ram / all).to_u32(), zswap: (zswap / all).to_u32(), swap: (swap / all).to_u32()
+        gpu: if gpu_for == 0 { NO_GPU } else { (gpu / gpu_for).to_u32() }
+        cpu: if cpu_for == 0 { NO_CPU } else { ((cpu + cpu_for / 2) / cpu_for).to_u16() }
+    }
+    .Some(Minute { usage, peak_in_ram: narrow(peak_in_ram), peak_cpu })
+}
+
+/// How long before the end of tick `n` the one before it ended.
+priv fn History.lasted(h: History, n: u64) -> u64 {
+    let to = h.ticks.at(n) ?? return 0
+    if n > 0 && h.ticks.at(n - 1) is .Some(from) { to - from } else { 0 }
+}
+
+/// Whether `key` has had descendants, so that its total differs from its own use.
+pub fn History.has_total(h: History, key: memscope.collector.Key) -> bool {
+    if h.tracks.get_view(key) is .Some(t) { t.has_total() } else { false }
+}
+
+/// The end of the newest tick.
+pub fn History.now(h: History) -> u64 { if h.ticks.next == 0 { 0 } else { h.ticks.at(h.ticks.next - 1) ?? 0 } }
+
+/// What `key` used over `range`, oldest first, with its descendants when `total` is set.
+pub fn History.steps(h: History, key: memscope.collector.Key, total: bool, range: Range) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let t = h.tracks.get_view(key) ?? return move out
+    let since = h.now().saturating_sub(range.span())
+    if range is .SixHours {
+        for n in h.minutes.oldest()..h.minutes.next {
+            let to = h.minutes.at(n) ?? continue
+            let from = if n > 0 { h.minutes.at(n - 1) ?? to - MINUTE_NS } else { h.began }
+            let m = t.minute(n, total) ?? continue
+            if to > since { out.push(step(m, from, to)) }
+        }
+        let rest = if total && t.has_total() { h.summary(t.total) } else { h.summary(t.own) }
+        let from = h.minute_began()
+        if rest is .Some(m) && h.now() > from { out.push(step(m, from, h.now())) }
+        return move out
+    }
+    for n in h.ticks.oldest()..h.ticks.next {
+        let to = h.ticks.at(n) ?? continue
+        let usage = unpack(t.tick(n, total) ?? continue)
+        if to > since { out.push(Step { from: to - h.lasted(n), to, usage, peak_cpu: usage.cpu ?? 0.0, peak_in_ram: usage.in_ram() }) }
+    }
+    move out
+}
+
+priv fn step(m: Minute, from: u64, to: u64) -> Step {
+    Step { from, to, usage: unpack(m.usage), peak_cpu: m.peak_cpu.to_f64() / 10.0, peak_in_ram: m.peak_in_ram.to_u64() }
+}

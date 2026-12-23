@@ -363,3 +363,21 @@ test "a process that connects later becomes an app at the next rescan" {
         assert find(tick(mut c), 10).app
     }
 }
+
+test "selecting a process reads its unit's file cache, even from a cgroup inside the unit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients } {
+        machine()?
+        spawn(Fake { pid: 10, start: 500 })?
+        join(10, "/user.slice/app.service/worker")?
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/user.slice/app.service")?
+        put("/sys/fs/cgroup/user.slice/app.service/memory.stat", "file 9000000\nactive_file 1048576\ninactive_file 2048\n")?
+        put("/proc/uptime", "65.31 400.00\n")?
+        let c = Collector.open(.None)
+        let key = Key { pid: 10, start: 500 }
+        assert tick(mut c).unit_cache.is_none()
+        let s = c.tick(Focus { selected: .Some(key) }, std.time.millis(1000))
+        assert s.unit_cache == .Some(1026)
+        assert key.age(s.uptime) == 60
+        assert s.find(key) == .Some(0)
+    }
+}
