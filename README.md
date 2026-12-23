@@ -15,7 +15,7 @@ It needs x86-64, a Wayland or X11 session, and a Vulkan driver.
 **With Nix**, at a release:
 
 ```sh
-nix run github:faldor20/vismon/v0.1.0
+nix run github:faldor20/vismon/v0.1.1
 ```
 
 Nix asks whether to trust the binary cache. Accept to download the build instead of compiling it. Only users in `trusted-users` can accept; others can add the cache to their system's settings:
@@ -30,7 +30,7 @@ nix.settings = {
 As a flake input:
 
 ```nix
-inputs.vismon.url = "github:faldor20/vismon/v0.1.0";
+inputs.vismon.url = "github:faldor20/vismon/v0.1.1";
 # then use inputs.vismon.packages.x86_64-linux.default
 ```
 
