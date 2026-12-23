@@ -43,9 +43,9 @@ Use these terms in the UI and the code.
 | **Read, Write** | Bytes a process caused to be read from drives, or changed in files on them | `read_bytes`, and `write_bytes` less `cancelled_write_bytes`, in `/proc/PID/io` |
 | **Disk** | Read + Write | derived |
 | **Faults** | Times a second a process stopped to wait for memory to come from a drive or zswap | `majflt` in `/proc/PID/stat` |
-| **Down, Up** | Bytes received and sent over connections that leave the machine | TCP counters, or a container's interfaces |
+| **External, Local** | Traffic that leaves the machine, other devices on the same network included; traffic that stays on it | see Network |
+| **Down, Up** | Bytes received and sent, in the traffic being shown (see Traffic shown) | TCP counters, or a container's interfaces |
 | **Network** | Down + Up | derived |
-| **Local** | Bytes over connections that stay on the machine, both directions together | as above |
 | **Latency** | Round-trip time | `rtt` in the connection's `tcp_info` |
 | **Resent** | Share of sent bytes that had to be sent again | `bytes_retrans ÷ bytes_sent` |
 | **Untraced** | Traffic the machine saw that no process or container can be charged with | derived |
@@ -137,23 +137,34 @@ One line per physical interface that is up: name, down and up rate, a graph of t
 | Containers | traffic of other network namespaces, at most what the first segment leaves. An estimate, `~`, because it includes traffic between containers |
 | Untraced | the rest: UDP, including HTTP/3 in browsers, packet headers, connections too short to be seen or whose owner wasn't found within 10 s, and what a container carried between its last reading and its exit |
 
-A last line has the machine's latency and resent share, over connections that leave it.
+A last line has the machine's latency and resent share, over external connections. The header and the Network tab's figure are always external, whatever the table shows, because they describe the interfaces.
 
 Only interfaces with hardware behind them count. Loopback, bridges, `veth` pairs and tunnels carry bytes that a physical interface also carries, or that never leave.
+
+### Traffic shown
+
+A control on the Network page, next to Group: **External**, **Local** or **All**. External is the default, as local traffic is mostly programs talking to their own helpers. The choice is saved, and applies to the table and the pane:
+
+- Down, Up, Network, both totals and Connections cover only the traffic shown. So do sorting, rollup, the pane's graphs and its list of connections. Changing it shows past data at once, as both kinds are always recorded.
+- Latency and Resent cover the connections shown. With All they leave out local ones, whose near-zero latency would hide the real one.
+- Share of network is measured against what the interfaces carried for External, all traced local traffic for Local, and the two together for All.
+- Local traffic between two processes counts for both, as one's Up and the other's Down. A row that holds both ends shows both.
+- A container's figure is external, since its interfaces don't tell the two apart.
+- If the selected process has connections that aren't shown, the list says how many: "3 local connections hidden".
 
 ### Process table
 
 - **Share of RAM** draws RAM, GPU and Zswap as adjacent solid segments, with full width equal to `MemTotal`. A striped segment follows for Swap less Zswap: the further RAM the process would need if all its swap came back. The status line gives the row's PID, percentage of RAM and command, and what started an app.
-- The columns per page are below. The bold one is the default sort, descending. The last draws two adjacent segments, with full width equal to the machine's own traffic over the same time, cut off there if the row has more.
+- The columns per page are below. The bold one is the default sort, descending. The last draws two adjacent segments, with full width equal to the machine's own traffic over the same time (for Network, see Traffic shown), cut off there if the row has more.
 
 | Page | Columns |
 |---|---|
 | Memory | Name, CPU, **In RAM**, RAM, GPU, Zswap, Swap, Share of RAM |
 | Disk | Name, **Disk**, Read, Write, Total read, Total written, Faults, Share of disk |
-| Network | Name, **Network**, Down, Up, Total down, Total up, Local, Connections, Latency, Resent, Share of network |
+| Network | Name, **Network**, Down, Up, Total down, Total up, Connections, Latency, Resent, Share of network |
 
 - Total read and written count from when a process started, and include children that have exited. Total down and up count from when vismon started. The status line says so.
-- Latency is averaged over a row's connections, weighted by their traffic. Resent covers the last minute and is blank if nothing was sent. Both leave out local connections.
+- Latency is averaged over a row's connections, weighted by their traffic. Resent covers the last minute and is blank if nothing was sent.
 - Columns are sortable, and sorting applies among siblings. The order must not change while the pointer is over a row, unless the user changes the sort or rollup.
 - The filter matches name, command line and PID. It keeps ancestors of matches visible, dimmed.
 - Names use the executable, with a role where one is known, such as `--type=gpu-process` → "gpu". Nix wrapper names (`.foo-wrapped`) and `/nix/store/HASH-` prefixes are stripped.
@@ -224,7 +235,7 @@ The selected process's TCP connections, or with Total its descendants' too: the 
 | the network | sending for over half the interval (`busy_time`) and none of the above |
 | nothing | otherwise |
 
-Local connections are listed too, marked local. Addresses are shown as they are, because looking up their names would create traffic and tell a name server what is being watched. For containers and for services whose connections can't be read, the pane says so instead of showing an empty list.
+With All, local connections are marked local. Addresses are shown as they are, because looking up their names would create traffic and tell a name server what is being watched. For containers and for services whose connections can't be read, the pane says so instead of showing an empty list.
 
 ### Quit and kill
 
@@ -238,7 +249,7 @@ Two buttons in the detail pane. The table has none, so a stray click can't end a
 
 ### Settings
 
-Stored in `$XDG_CONFIG_HOME/vismon/config.json`, since Blood's standard library reads JSON and not TOML: page, grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), each page's sort column and visible columns, theme (system, light, dark), compositor override. A file from before there were pages keeps its sort and columns, for Memory. The settings panel holds the interval, the current page's columns and the theme. The compositor override, a process name for sessions where none is found, is only in the file.
+Stored in `$XDG_CONFIG_HOME/vismon/config.json`, since Blood's standard library reads JSON and not TOML: page, grouping, rollup, refresh interval while focused (1, 2, 5 or 10 s; default 2), each page's sort column and visible columns, traffic shown, theme (system, light, dark), compositor override. A file from before there were pages keeps its sort and columns, for Memory. The settings panel holds the interval, the current page's columns and the theme. The compositor override, a process name for sessions where none is found, is only in the file.
 
 The system theme comes from the desktop portal, once at startup. `ui` reports no changes to it.
 
@@ -382,16 +393,16 @@ Being started inside a user namespace, such as an AppImage sandbox, also blocks 
 
 ### History
 
-In-memory ring buffers of 36-byte samples (CPU, RAM, GPU, zswap, swap, read, write, down and up, `u32` each). Rates are in units of 16 bytes per second, which reaches 68 GB/s:
+In-memory ring buffers of 44-byte samples (CPU, RAM, GPU, zswap, swap, read, write, and down and up for external and local traffic, `u32` each). Rates are in units of 16 bytes per second, which reaches 68 GB/s:
 
 - 10 minutes at the tick rate: 300 samples at 2 s
-- 6 hours of 1-minute averages, weighted by time, with the peaks of CPU, In RAM and the four rates
+- 6 hours of 1-minute averages, weighted by time, with the peaks of CPU, In RAM, read, write, and down and up for external, local and all traffic. The last can't be worked out from the other two, whose peaks may be at different times
 
 A reading of a process's disk or network use covers every tick since the last one, so its rate is written to all of those. A minute ends on a tick with a reading, and can take up to 10 s longer for it.
 
 The machine's CPU, and the rates of each drive and interface, are kept at the tick rate too. Their graphs cover 5 minutes, which fits at every refresh setting.
 
-That is about 33 KB per series, or 10 MB for 300 series. A process also records a Total series from when it first has a child. Reconstructing it later would lose children that have exited. A process's history goes when it exits, unless the detail pane is open on it, since nothing else can show it.
+That is about 43 KB per series, or 13 MB for 300 series. A process also records a Total series from when it first has a child. Reconstructing it later would lose children that have exited. A process's history goes when it exits, unless the detail pane is open on it, since nothing else can show it.
 
 ## Technology
 
@@ -485,7 +496,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
 6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane. Done.
 7. **Network.** Connections, owners, containers, the Network table, bars and pane. Done.
-8. **Connections.** The list in the pane.
+8. **Connections.** The list in the pane, and the choice of traffic shown.
 
 ## Acceptance checks
 
@@ -504,7 +515,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 - A drive's rates match `/proc/diskstats`, and the read and write bars each add up to the root cgroup's `io.stat`.
 - A process that writes 500 MB and syncs shows 500 MB written, within 1%. When a shell started it and reaps it, the shell's row with rollup on shows 500 MB once: no second burst in its rate, and 500 MB in its total.
 - Stopping a service's writes leaves no rate on its first process after 10 s.
-- `curl` downloading 100 MB over TCP to a slow sink shows 100 MB down within 5%, on its own row, and the same transfer from this machine's own address shows under Local with Down unchanged.
+- `curl` downloading 100 MB over TCP to a slow sink shows 100 MB down within 5%, on its own row, and the same transfer from this machine's own address shows with Local chosen and not with External. With All, Down is the sum of the two.
 - A download inside a Docker container appears on the container's row and in the Containers segment, and not in Untraced.
 - Apps, Containers and Untraced add up to what the physical interfaces carried.
 - A connection held by a parent and its child is counted once.
