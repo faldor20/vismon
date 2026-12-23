@@ -1,3 +1,5 @@
+<img src="assets/icon/256.png" width="128" alt="">
+
 # vismon
 
 A small process monitor for Linux that accounts for all memory: RAM, GPU buffers and swap, per process and grouped by app. It is short for viscera monitor. [SPEC.md](SPEC.md) explains what is measured and how.
@@ -50,6 +52,7 @@ nix build .#portable
 | `src/collect` | Reading `/proc`, the display's clients, and the background sampler |
 | `src/model` | Grouping, history and number formats, with no I/O |
 | `src/ui` | The window, detail pane and icons |
+| `assets/icon` | The app's icon, one file per size |
 | `nix` | The Blood toolchain, system libraries and package |
 
 To release, set the version in `package.blood`, commit, and push a tag such as `v0.1.0`. CI builds it, fills the cache and publishes the binary.

@@ -21,6 +21,10 @@ pkgs.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -D vismon $out/bin/vismon
+    for icon in ${../assets/icon}/*.png; do
+      size=$(basename $icon .png)
+      install -Dm644 $icon $out/share/icons/hicolor/''${size}x$size/apps/vismon.png
+    done
     runHook postInstall
   '';
   desktopItems = [ (pkgs.makeDesktopItem {
@@ -28,7 +32,7 @@ pkgs.stdenv.mkDerivation {
     desktopName = "vismon";
     comment = "See what is using memory";
     exec = "vismon";
-    icon = "utilities-system-monitor";
+    icon = "vismon";
     categories = [ "System" "Monitor" ];
   }) ];
   meta.mainProgram = "vismon";
