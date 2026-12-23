@@ -1,0 +1,97 @@
+/// What the machine's drives do. Only physical drives count: partitions, and layers such as `loop`
+/// and `dm`, pass on the same bytes.
+namespace vismon.disk
+
+/// Rates are bytes a second, over the last 10 s unless they say otherwise, and absent until there
+/// are two readings.
+@derive(std.Json)
+pub struct Drive {
+    pub name: str
+    pub read: Option<u64> = .None
+    pub write: Option<u64> = .None
+    /// Average milliseconds a request took, absent when there were none.
+    pub read_latency: Option<f64> = .None
+    pub write_latency: Option<f64> = .None
+    /// Requests under way, on average.
+    pub queue: Option<f64> = .None
+    /// Since the last tick, for the graph.
+    pub read_now: Option<u64> = .None
+    pub write_now: Option<u64> = .None
+}
+
+/// The whole machine's use of its drives.
+@derive(std.Json)
+pub struct Machine {
+    pub drives: Vec<Drive> = []
+}
+
+/// All drives together.
+pub fn Machine.read(m: Machine) -> Option<u64> { sum([d.read for d in m.drives]) }
+pub fn Machine.write(m: Machine) -> Option<u64> { sum([d.write for d in m.drives]) }
+
+priv fn sum(xs: Vec<Option<u64>>) -> Option<u64> {
+    let out: Option<u64> = .None
+    for x in xs { if x is .Some(n) { out = .Some((out ?? 0) + n) } }
+    out
+}
+
+pub struct Disk {
+    /// Names of the physical drives, and of everything else in `diskstats`.
+    priv physical: Map<str, bool> = Map.new()
+    priv recent: Map<str, vismon.recent.Recent<vismon.procfs.DriveCount>> = Map.new()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Disk.new() -> Disk { Disk {} }
+
+/// Reads the machine's figures. `rescan` looks again at which drives there are.
+pub fn Disk.machine(mut d: Disk, now: u64, rescan: bool) -> Machine needs { std.sys.Fs } {
+    if rescan { d.physical = Map.new() }
+    Machine { drives: d.drives(now) }
+}
+
+priv fn Disk.drives(mut d: Disk, now: u64) -> Vec<Drive> needs { std.sys.Fs } {
+    let out: Vec<Drive> = []
+    let _ = vismon.file.load("/proc/diskstats", mut d.buf)
+    let before = std.mem.take(mut d.recent)
+    for line in vismon.procfs.drives(d.buf) {
+        // An empty card reader is a drive too, but not one worth a line.
+        if !d.is_physical(line.name) || line.count.reads + line.count.writes == 0 { continue }
+        let recent = move before.remove(line.name) ?? vismon.recent.Recent.over(vismon.collector.RATE_S)
+        if recent.last() is .Some(last) && went_back(last, line.count) { recent = vismon.recent.Recent.over(vismon.collector.RATE_S) }
+        recent.push(now, line.count)
+        out.push(report(line.name, recent))
+        d.recent.insert(line.name.clone(), move recent)
+    }
+    move out
+}
+
+priv fn Disk.is_physical(mut d: Disk, name: str) -> bool needs { std.sys.Fs } {
+    if d.physical.get_cloned(name) is .Some(known) { return known }
+    let physical = std.sys.Fs.exists("/sys/block/$name/device") ?? false
+    d.physical.insert(name.clone(), physical)
+    physical
+}
+
+/// Whether a drive was replaced by another of its name, or one of the kernel's 32-bit times wrapped.
+priv fn went_back(a: vismon.procfs.DriveCount, b: vismon.procfs.DriveCount) -> bool {
+    b.reads < a.reads || b.read < a.read || b.read_ms < a.read_ms || b.writes < a.writes || b.written < a.written || b.write_ms < a.write_ms || b.queued_ms < a.queued_ms
+}
+
+priv fn report(name: str, recent: vismon.recent.Recent<vismon.procfs.DriveCount>) -> Drive {
+    let out = Drive { name: name.clone() }
+    if recent.change() is .Some(c) {
+        out.read = .Some(vismon.recent.per_second(c.to.read - c.from.read, c.ns))
+        out.write = .Some(vismon.recent.per_second(c.to.written - c.from.written, c.ns))
+        out.read_latency = average(c.to.read_ms - c.from.read_ms, c.to.reads - c.from.reads)
+        out.write_latency = average(c.to.write_ms - c.from.write_ms, c.to.writes - c.from.writes)
+        out.queue = .Some((c.to.queued_ms - c.from.queued_ms).to_f64() * 1_000_000.0 / c.ns.to_f64())
+    }
+    if recent.latest() is .Some(c) {
+        out.read_now = .Some(vismon.recent.per_second(c.to.read - c.from.read, c.ns))
+        out.write_now = .Some(vismon.recent.per_second(c.to.written - c.from.written, c.ns))
+    }
+    move out
+}
+
+priv fn average(total: u64, count: u64) -> Option<f64> { if count == 0 { .None } else { .Some(total.to_f64() / count.to_f64()) } }

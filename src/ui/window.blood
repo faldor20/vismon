@@ -1,9 +1,11 @@
-/// The window: a bar for the whole machine's memory, a tree of processes, and a pane on one of them.
+/// The window: a page each for memory, disk and network, with the whole machine's figures, a tree of
+/// processes, and a pane on one of them. What differs between the pages is in `pages.blood`.
 namespace vismon.window
 
 @derive(Copy, Eq) pub enum Win { Main }
 
 pub enum Msg {
+    Page { to: vismon.collector.Page }
     Sort { by: vismon.tree.Column }
     Toggle { key: vismon.collector.Key }
     Filter { text: str }
@@ -51,7 +53,11 @@ pub struct State {
     order: vismon.tree.Order = vismon.tree.Order.new()
     forest: vismon.tree.Forest = vismon.tree.Forest.new()
     rows: Vec<vismon.tree.Row> = []
+    page: vismon.collector.Page = .Memory
     hidden: Vec<vismon.tree.Column> = []
+    /// Each page's layout as it was left, in the order of `PAGES`. The open page's is in `choice` and
+    /// `hidden` instead.
+    layouts: Vec<vismon.settings.Layout> = layouts(vismon.settings.Settings {})
     refresh: u64 = 2
     theme: vismon.settings.Theme = .System
     compositor: str = ""
@@ -88,18 +94,54 @@ pub struct State {
 /// Everything here is shown by the settings panel or the toolbar, and kept for the next run.
 pub fn State.settings(s: State) -> vismon.settings.Settings {
     let c = s.choice
+    let all = s.layouts.clone()
+    all[place(PAGES, s.page)] = s.layout()
     vismon.settings.Settings {
-        group: c.group, rollup: c.rollup, sort: c.sort, descending: c.descending
-        hidden: s.hidden.clone(), refresh: s.refresh, theme: s.theme, compositor: s.compositor.clone()
+        page: s.page, group: c.group, rollup: c.rollup, sort: all[0].sort, descending: all[0].descending
+        hidden: all[0].hidden.clone(), disk: all[1].clone(), network: all[2].clone()
+        refresh: s.refresh, theme: s.theme, compositor: s.compositor.clone()
     }
 }
 
+/// How the open page's table is arranged.
+priv fn State.layout(s: State) -> vismon.settings.Layout {
+    vismon.settings.Layout { sort: s.choice.sort, descending: s.choice.descending, hidden: s.hidden.clone() }
+}
+
+/// Every page's layout, with the default sort for one that names another page's column.
+priv fn layouts(set: vismon.settings.Settings) -> Vec<vismon.settings.Layout> {
+    let all: Vec<vismon.settings.Layout> = [vismon.settings.Layout { sort: set.sort, descending: set.descending, hidden: set.hidden.clone() }, set.disk.clone(), set.network.clone()]
+    for i in 0..PAGES.len() {
+        let known = all[i].sort is .Name
+        for c in columns(PAGES[i]) { if c.by == all[i].sort { known = true } }
+        if !known { all[i].sort = headline(PAGES[i]) }
+    }
+    move all
+}
+
+priv fn State.turn(mut s: State, to: vismon.collector.Page) {
+    s.layouts[place(PAGES, s.page)] = s.layout()
+    s.page = to
+    s.restore_layout()
+    s.cross = .None
+}
+
+priv fn State.restore_layout(mut s: State) {
+    let own = s.layouts[place(PAGES, s.page)].clone()
+    s.choice.sort = own.sort
+    s.choice.descending = own.descending
+    s.hidden = own.hidden.clone()
+}
+
 pub fn State.restore(set: vismon.settings.Settings, desktop_dark: bool) -> State {
-    State {
-        choice: vismon.tree.Choice { group: set.group, rollup: set.rollup, sort: set.sort, descending: set.descending }
-        hidden: set.hidden.clone(), refresh: std.num.max(set.refresh, 1), theme: set.theme, compositor: set.compositor.clone()
+    let s = State {
+        choice: vismon.tree.Choice { group: set.group, rollup: set.rollup }
+        page: set.page, layouts: layouts(set)
+        refresh: std.num.max(set.refresh, 1), theme: set.theme, compositor: set.compositor.clone()
         desktop_dark
     }
+    s.restore_layout()
+    move s
 }
 
 pub fn State.dark(s: State) -> bool { match s.theme { .System => s.desktop_dark, .Light => false, .Dark => true } }
@@ -171,8 +213,8 @@ priv fn interact(set: vismon.settings.Settings, plans: std.sync.Channel<vismon.s
         let interval = pace(mut r, std.time.millis(1000 * s.refresh.to_i64()))
         let visible: Vec<vismon.collector.Key> = [row.key for row in s.rows]
         let selected: Option<vismon.collector.Key> = if s.selected is .Some(d) && !d.exited { .Some(d.key) } else { .None }
-        if interval != asked.interval || window != asked.window || selected != asked.focus.selected || visible != asked.focus.visible {
-            asked = vismon.sampler.Plan { interval, window, focus: vismon.collector.Focus { selected, visible } }
+        if interval != asked.interval || window != asked.window || selected != asked.focus.selected || s.page != asked.focus.page || visible != asked.focus.visible {
+            asked = vismon.sampler.Plan { interval, window, focus: vismon.collector.Focus { page: s.page, selected, visible } }
             let _ = plans.try_send(asked.clone())
         }
     }
@@ -303,6 +345,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // Only a new sort may move rows the pointer is over.
     let hold = true
     match move msg {
+        .Page { to } => {
+            if to == s.page { return () }
+            s.turn(to)
+            hold = false
+        }
         .Sort { by } => {
             s.choice.descending = if s.choice.sort == by { !s.choice.descending } else { by != .Name }
             s.choice.sort = by
@@ -404,20 +451,11 @@ const PAD: f32 = 20.0
 const GAP: f32 = 12.0
 const ROW_H: f32 = 26.0
 const INDENT: f32 = 16.0
-const NUM_W: f32 = 72.0
-const BAR_W: f32 = 200.0
 const SMALL: f32 = 12.0
 const ICON: f32 = 16.0
-/// As wide as the table's last column, which is under it.
-const LOAD_W: f32 = BAR_W + 8.0
+/// As wide as the Memory table's last column, which is under it.
+const LOAD_W: f32 = 208.0
 const LOAD_H: f32 = 72.0
-
-priv struct Column { by: vismon.tree.Column, title: str }
-
-priv const COLUMNS: [Column; 6] = [
-    Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
-    Column { by: .Gpu, title: "GPU" }, Column { by: .Zswap, title: "Zswap" }, Column { by: .Swap, title: "Swap" }
-]
 
 /// RAM, GPU, kernel and swap were checked together for colour-blind separation on each background.
 priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, other: ui.Color, track: ui.Color, cpu: ui.Color, peak: ui.Color }
@@ -479,6 +517,7 @@ priv fn keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Right, none, .Into)
     v.key(.Left, none, .Out)
     v.key(.Char { ch: 47 }, none, .FocusFilter)
+    for i in 0..PAGES.len() { v.key(.Char { ch: 49 + i.to_u32() }, none, .Page { to: PAGES[i] }) }
     if s.selected.is_some() { v.key(.Escape, none, .Close) }
 }
 
@@ -487,12 +526,18 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, gap: GAP, style: root }) { mut v =>
         if s.snap is .Some(snap) {
             if snap.sandboxed { v.text("sandboxed", SANDBOXED, st.plain) }
-            let hint = machine(snap, s.history.load(), s.history.now(), st, mut v)
+            tabs(s, snap, st, mut v)
+            let hint = match s.page {
+                .Memory => machine(snap, s.history.load(), s.history.now(), st, mut v)
+                .Disk => drives(snap, s.history, st, mut v)
+                .Network => links(snap, s.history, st, mut v)
+            }
             toolbar(s, st, mut v)
-            header(s, st, mut v)
+            let about = header(s, st, mut v)
+            if !about.is_empty() { hint = move about }
             let over = table(s, snap, st, mut v)
             s.over_rows.set(over is .Some(_))
-            if over is .Some(i) { hint = describe(s.rows[i], snap) }
+            if over is .Some(i) { hint = describe(s.page, s.rows[i], snap) }
             if s.selected is .Some(d) {
                 detail(d, s, snap.uptime, snap.system.total, st, mut v)
             }
@@ -651,32 +696,37 @@ priv fn settings(s: State, st: Styles, mut v: ui.View<Msg>) {
     v.text("refresh", "Refresh, while the window is focused", st.muted)
     let rates = [1u64, 2, 5, 10]
     ui.kit.segments(mut v, "rates", ["1 s", "2 s", "5 s", "10 s"], place(rates, s.refresh), 306.0, theme) { i => .Refresh { seconds: rates[i] } }
-    v.text("columns", "Columns", st.muted)
-    for i in 0..COLUMNS.len() {
-        let col = COLUMNS[i]
+    v.text("columns", "Columns on this page", st.muted)
+    for col in columns(s.page) {
         if col.by is .Zswap && !s.has_zswap() { continue }
         check(col.title, !s.hidden.contains(col.by), .Column { by: col.by }, st, mut v)
     }
     if !s.unsaved.is_empty() { v.text("unsaved", s.unsaved, st.plain) }
 }
 
-priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) {
+/// Draws the columns' titles, and returns an explanation of the one the pointer is over.
+priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) -> str {
     let c = s.choice
     let t = st.ink.t
     let left = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.sized(SMALL, ui.FACE_MEDIUM) })
     let right = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Right) })
     let arrow = if c.descending { "↓" } else { "↑" }
+    let share = share_column(s.page)
+    let hint = ""
     v.row("head", ui.Box { gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
         v.button_box("name", if c.sort is .Name { "Name $arrow" } else { "Name" }, .Fill, .Fixed(20.0), left, .Sort { by: .Name })
-        for i in 0..COLUMNS.len() {
-            let col = COLUMNS[i]
+        let all = columns(s.page)
+        for i in 0..all.len() {
+            let col = all[i]
             if !s.shows(col.by) { continue }
-            v.col_ix(i, ui.Box { w: .Fixed(NUM_W) }) { mut v =>
+            if v.hover_within(v.scope_id().index(i)) { hint = col.about.clone() }
+            v.col_ix(i, ui.Box { w: .Fixed(col.w) }) { mut v =>
                 v.button_box("sort", if c.sort == col.by { "$arrow ${col.title}" } else { col.title.clone() }, .Fill, .Fixed(20.0), right, .Sort { by: col.by })
             }
         }
-        v.text_box("share", "Share of RAM", .Fixed(BAR_W), .Fixed(20.0), left)
+        v.text_box("share", share.title, .Fixed(share.w), .Fixed(20.0), left)
     }
+    move hint
 }
 
 /// Draws the rows, and returns which one the pointer is over.
@@ -689,6 +739,8 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
     let faint = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let over: Option<u64> = .None
     let marked = s.marked()
+    let all = columns(s.page)
+    let share_w = share_column(s.page).w
     v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
         for i in 0..s.rows.len() {
             let row = s.rows[i]
@@ -710,16 +762,8 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
                     if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${vismon.format.size(size)}", faint) }
                 }
-                let cells = [
-                    if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
-                    vismon.format.estimate(u.in_ram(), u.partial)
-                    vismon.format.estimate(u.ram, u.partial)
-                    if u.gpu is .Some(x) { vismon.format.size(x) } else { "" }
-                    vismon.format.estimate(u.zswap, true)
-                    vismon.format.estimate(u.swap, u.partial)
-                ]
-                for n in 0..cells.len() { if !s.shows(COLUMNS[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(NUM_W) }) { mut v => v.text_box("n", cells[n], .Fill, .Hug, num) } }
-                v.row("share", ui.Box { w: .Fixed(BAR_W), h: .Fixed(8.0), style: track }) { mut v => share(u, snap.system.total, st.ink, mut v) }
+                for n in 0..all.len() { if !s.shows(all[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", cell(u, all[n].by), .Fill, .Hug, num) } }
+                v.row("share", ui.Box { w: .Fixed(share_w), h: .Fixed(8.0), style: track }) { mut v => share(s.page, u, snap, share_w, st.ink, mut v) }
             }
         }
     }
@@ -729,27 +773,4 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
 /// A program's icon, or the space for one, so that names stay in line.
 fn icon(s: State, exe: str, mut v: ui.View<Msg>) {
     if s.icons.get_cloned(exe) is .Some(id) { v.image("icon", ui.Size { w: ICON, h: ICON }, id) } else { v.spacer("icon", .Fixed(ICON), .Hug) }
-}
-
-/// RAM, GPU and zswap, on a scale where the full width is all the machine's RAM. Then, striped, the
-/// further RAM its swap would need if it all came back.
-priv fn share(u: vismon.tree.Usage, total: u64, i: Ink, mut v: ui.View<Msg>) {
-    let scale = BAR_W / total.to_f32()
-    let ram = u.ram.to_f32() * scale
-    let gpu = (u.gpu ?? 0).to_f32() * scale
-    if ram > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, ram, 8.0), fill: i.ram }) }
-    if gpu > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ram, 0.0, gpu, 8.0), fill: i.gpu }) }
-    let zswap = u.zswap.to_f32() * scale
-    if zswap > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ram + gpu, 0.0, zswap, 8.0), fill: i.swap }) }
-    let swap = u.swap.saturating_sub(u.zswap).to_f32() * scale
-    if swap > 1.0 { stripes(ram + gpu + zswap + 2.0, swap, 8.0, i.swap, mut v) }
-}
-
-priv fn describe(row: vismon.tree.Row, snap: vismon.collector.Snapshot) -> str {
-    let p = snap.processes[row.process]
-    let of = 100.0 * row.usage.in_ram().to_f64() / snap.system.total.to_f64()
-    let note = if row.usage.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
-    let origin = vismon.tree.origin(snap, row.process)
-    let from = if origin.is_empty() { "" } else { "   from $origin" }
-    "pid ${p.key.pid}   ${vismon.format.percent(of)} of RAM$note$from   ${p.command}"
 }

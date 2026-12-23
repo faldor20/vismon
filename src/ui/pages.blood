@@ -1,0 +1,260 @@
+/// What each page shows of its own: the tab, the table's columns, and the drives' and interfaces'
+/// figures above it.
+namespace vismon.window
+
+const PAGES: [vismon.collector.Page; 3] = [.Memory, .Disk, .Network]
+
+/// A column of the table. `about` explains it in the status line.
+struct Column { by: vismon.tree.Column, title: str, w: f32 = 72.0, about: str = "" }
+
+/// The columns a page can show, in order, without the name and the share.
+fn columns(page: vismon.collector.Page) -> Vec<Column> {
+    match page {
+        .Memory => [
+            Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
+            Column { by: .Gpu, title: "GPU" }, Column { by: .Zswap, title: "Zswap" }, Column { by: .Swap, title: "Swap" }
+        ]
+        .Disk => [
+            Column { by: .Disk, title: "Disk", about: "Read + Write, over the last 10 seconds." }
+            Column { by: .Read, title: "Read", about: "What the program caused to be read from drives, over the last 10 seconds. Files already in RAM aren't read again." }
+            Column { by: .Write, title: "Write", about: "What the program changed in files on drives, over the last 10 seconds. The drive writes it a little later." }
+            Column { by: .TotalRead, title: "Total read", w: 78.0, about: "Since the program started, with children that have exited." }
+            Column { by: .TotalWritten, title: "Total written", w: 88.0, about: "Since the program started, with children that have exited." }
+            Column { by: .Faults, title: "Faults", w: 64.0, about: "Times a second the program stopped to wait for memory to come from a drive or zswap." }
+        ]
+        .Network => [
+            Column { by: .Network, title: "Network", w: 66.0, about: "Down + Up, over the last 10 seconds." }
+            Column { by: .Down, title: "Down", w: 66.0, about: "Received over TCP connections that leave the machine, over the last 10 seconds." }
+            Column { by: .Up, title: "Up", w: 66.0, about: "Sent over TCP connections that leave the machine, over the last 10 seconds." }
+            Column { by: .TotalDown, title: "Total down", w: 72.0, about: "Since vismon started." }
+            Column { by: .TotalUp, title: "Total up", w: 62.0, about: "Since vismon started." }
+            Column { by: .Local, title: "Local", w: 66.0, about: "Carried by connections that stay on this machine, both ways together, over the last 10 seconds." }
+            Column { by: .Connections, title: "Connections", w: 82.0, about: "Open TCP connections, local ones included." }
+            Column { by: .Latency, title: "Latency", w: 58.0, about: "Round-trip time, averaged over the connections that leave the machine by how much each carries." }
+            Column { by: .Resent, title: "Resent", w: 54.0, about: "How much of what was sent in the last minute had to be sent again. Blank when nothing was." }
+        ]
+    }
+}
+
+/// The column a page is sorted by until the user picks another.
+fn headline(page: vismon.collector.Page) -> vismon.tree.Column { match page { .Memory => .InRam, .Disk => .Disk, .Network => .Network } }
+
+/// The last column, whose cells are bars.
+struct Share { title: str, w: f32 }
+
+fn share_column(page: vismon.collector.Page) -> Share {
+    match page {
+        .Memory => Share { title: "Share of RAM", w: 200.0 }
+        .Disk => Share { title: "Share of disk", w: 200.0 }
+        .Network => Share { title: "Share of network", w: 110.0 }
+    }
+}
+
+/// What a row's cell says. Blank is unknown, and 0 none.
+fn cell(u: vismon.tree.Usage, by: vismon.tree.Column) -> str {
+    match by {
+        .Cpu => if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
+        .InRam => vismon.format.estimate(u.in_ram(), u.partial)
+        .Ram => vismon.format.estimate(u.ram, u.partial)
+        .Gpu => if u.gpu is .Some(x) { vismon.format.size(x) } else { "" }
+        .Zswap => vismon.format.estimate(u.zswap, true)
+        .Swap => vismon.format.estimate(u.swap, u.partial)
+        .Faults => if u.faults is .Some(x) { vismon.format.count(x) } else { "" }
+        _ => ""
+    }
+}
+
+/// A row's bar, with the parts of its figure side by side.
+fn share(page: vismon.collector.Page, u: vismon.tree.Usage, snap: vismon.collector.Snapshot, w: f32, i: Ink, mut v: ui.View<Msg>) {
+    match page {
+        .Memory => {
+            // On a scale where the full width is all the machine's RAM.
+            let scale = w / snap.system.total.to_f32()
+            let end = bars([(u.ram.to_f32() * scale, i.ram), ((u.gpu ?? 0).to_f32() * scale, i.gpu), (u.zswap.to_f32() * scale, i.swap)], mut v)
+            // The further RAM its swap would need if it all came back.
+            let swap = u.swap.saturating_sub(u.zswap).to_f32() * scale
+            if swap > 1.0 { stripes(end + 2.0, swap, 8.0, i.swap, mut v) }
+        }
+        .Disk | .Network => ()
+    }
+}
+
+/// Draws parts side by side, and returns where they end.
+priv fn bars(parts: Vec<(f32, ui.Color)>, mut v: ui.View<Msg>) -> f32 {
+    let x: f32 = 0.0
+    for p in parts {
+        if p.0 > 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, p.0, 8.0), fill: p.1 }) }
+        x += p.0
+    }
+    x
+}
+
+/// What the status line says about a row.
+fn describe(page: vismon.collector.Page, row: vismon.tree.Row, snap: vismon.collector.Snapshot) -> str {
+    let p = snap.processes[row.process]
+    let u = row.usage
+    let of = match page {
+        .Memory => "   ${vismon.format.percent(100.0 * u.in_ram().to_f64() / snap.system.total.to_f64())} of RAM"
+        .Disk | .Network => ""
+    }
+    let note = if page is .Memory && u.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
+    let origin = vismon.tree.origin(snap, row.process)
+    let from = if origin.is_empty() { "" } else { "   from $origin" }
+    "pid ${p.key.pid}$of$note$from   ${p.command}"
+}
+
+/// The pages, each with its resource's current figure.
+fn tabs(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) {
+    let t = st.ink.t
+    let m = snap.system
+    let figures = [
+        "${vismon.format.gib(m.total - m.available)} / ${vismon.format.gib(m.total)} GB"
+        both("R", snap.disk.read(), "W", snap.disk.write())
+        both("↓", snap.network.down(), "↑", snap.network.up())
+    ]
+    let on = v.style(ui.Style { bg: .Some(st.ink.track), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let title = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.row("tabs", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..PAGES.len() {
+            // As wide as its longest figure, so that no tab moves.
+            let w: ui.Sizing = .Fixed([188.0f32, 232.0, 250.0][i])
+            v.row_ix(i, ui.Box { w, h: .Fixed(28.0), gap: 10.0, align: .Center, style: if s.page == PAGES[i] { on } else { off } }) { mut v =>
+                v.on_click(.Page { to: PAGES[i] })
+                v.text("name", ["Memory", "Disk", "Network"][i], title)
+                v.text("now", figures[i], st.muted)
+            }
+        }
+    }
+}
+
+priv fn both(a: str, x: Option<u64>, b: str, y: Option<u64>) -> str { "$a ${rate(x)}   $b ${rate(y)}" }
+
+priv fn rate(x: Option<u64>) -> str { if x is .Some(n) { vismon.format.rate(n) } else { "" } }
+
+/// The drives. Returns an explanation of whichever part is under the pointer.
+fn drives(snap: vismon.collector.Snapshot, h: vismon.history.History, st: Styles, mut v: ui.View<Msg>) -> str {
+    let i = st.ink
+    let all = snap.disk.drives
+    let graphs = [Graph { name: d.name.clone(), steps: h.drive(d.name) } for d in all]
+    let hint = ""
+    v.row("machine", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        let width = v.width() - 2.0 * PAD - 2.0 * GAP - LOAD_W
+        v.col("drives", ui.Box { w: .Fixed(width), gap: GAP }) { mut v =>
+            if v.hover_within(v.scope_id().child("list")) {
+                hint = "Latency is the average time a request took. Drives acknowledge writes in batches, so theirs is normally the higher one. Queue is how many requests were under way, on average."
+            }
+            v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+                v.on_click(.Nothing)
+                if all.is_empty() { v.text("none", "No drive found", st.muted) }
+                for n in 0..all.len() {
+                    let d = all[n]
+                    v.row_ix(n, ui.Box { h: .Fixed(20.0), gap: 18.0, align: .Center }) { mut v =>
+                        v.text_box("name", d.name, .Fixed(90.0), .Hug, st.strong)
+                        figure("read", "Read", rate(d.read), wait(d.read_latency), .Some(i.ram), st, mut v)
+                        figure("write", "Write", rate(d.write), wait(d.write_latency), .Some(i.gpu), st, mut v)
+                        figure("queue", "Queue", if d.queue is .Some(q) { vismon.format.count(q) } else { "" }, "", .None, st, mut v)
+                    }
+                }
+            }
+        }
+        if v.hover_within(v.scope_id().child("graph")) { hint = peak("Reads and writes", graphs) }
+        v.col("graph", ui.Box { w: .Fixed(LOAD_W), gap: GAP }) { mut v => meters(graphs, h.now(), st, mut v) }
+    }
+    move hint
+}
+
+/// The interfaces. Returns an explanation of whichever part is under the pointer.
+fn links(snap: vismon.collector.Snapshot, h: vismon.history.History, st: Styles, mut v: ui.View<Msg>) -> str {
+    let i = st.ink
+    let all = snap.network.links
+    let graphs = [Graph { name: l.name.clone(), steps: h.link(l.name) } for l in all]
+    let hint = ""
+    v.row("machine", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        let width = v.width() - 2.0 * PAD - 2.0 * GAP - LOAD_W
+        v.col("links", ui.Box { w: .Fixed(width), gap: GAP }) { mut v =>
+            if v.hover_within(v.scope_id().child("list")) {
+                hint = "Everything the interface carried, over the last 10 seconds. Bridges, tunnels and loopback aren't listed, as what they carry also passes here, or never leaves the machine."
+            }
+            v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+                v.on_click(.Nothing)
+                if all.is_empty() { v.text("none", "No network interface is up", st.muted) }
+                for n in 0..all.len() {
+                    let l = all[n]
+                    v.row_ix(n, ui.Box { h: .Fixed(20.0), gap: 18.0, align: .Center }) { mut v =>
+                        v.text_box("name", l.name, .Fixed(90.0), .Hug, st.strong)
+                        figure("down", "Down", rate(l.down), "", .Some(i.ram), st, mut v)
+                        figure("up", "Up", rate(l.up), "", .Some(i.gpu), st, mut v)
+                        if l.faults > 0 { v.text("faults", "${l.faults} errors and drops", st.plain) }
+                    }
+                }
+            }
+        }
+        if v.hover_within(v.scope_id().child("graph")) { hint = peak("Traffic both ways", graphs) }
+        v.col("graph", ui.Box { w: .Fixed(LOAD_W), gap: GAP }) { mut v => meters(graphs, h.now(), st, mut v) }
+    }
+    move hint
+}
+
+priv fn wait(ms: Option<f64>) -> str { if ms is .Some(x) { vismon.format.millis(x) } else { "" } }
+
+/// A named value, and another after it.
+priv fn figure(key: str, name: str, value: str, more: str, color: Option<ui.Color>, st: Styles, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fixed(if more.is_empty() && color.is_none() { 90.0 } else { 170.0 }), gap: 6.0, align: .Center }) { mut v =>
+        if color is .Some(c) { swatch(c, mut v) }
+        v.text("name", name, st.muted)
+        v.text("value", value, st.plain)
+        v.text("more", more, st.muted)
+    }
+}
+
+/// The steps of one drive or interface.
+priv struct Graph { name: str, steps: Vec<vismon.history.Step> }
+
+/// Both ways together.
+priv fn throughput(x: vismon.history.Step) -> f64 { ((x.rates.read ?? 0) + (x.rates.write ?? 0) + (x.rates.down ?? 0) + (x.rates.up ?? 0)).to_f64() }
+
+priv fn peak(what: str, graphs: Vec<Graph>) -> str {
+    let top = 0.0
+    for g in graphs { top = std.num.max(top, largest([throughput(x) for x in g.steps])) }
+    "$what over the last 5 minutes, ${vismon.format.rate(top.to_u64())} at most."
+}
+
+/// The last 5 minutes of every drive or interface, sharing the height of one graph.
+priv fn meters(graphs: Vec<Graph>, now: u64, st: Styles, mut v: ui.View<Msg>) {
+    v.on_click(.Nothing)
+    // As tall as the CPU graph's title, so the table stays where it is when the page changes.
+    v.row("title", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => v.text("text", "Last 5 minutes", st.muted) }
+    let count = std.num.max(graphs.len(), 1).to_f32()
+    let height = std.num.max(((LOAD_H - 6.0 * (count - 1.0)) / count).floor(), 14.0)
+    let back = v.style(ui.Style { bg: .Some(st.ink.track), radius: 4.0, clip_children: true })
+    v.col("graphs", ui.Box { gap: 6.0 }) { mut v =>
+        for n in 0..graphs.len() {
+            v.row_ix(n, ui.Box { h: .Fixed(height), align: .Center, gap: 8.0 }) { mut v =>
+                let named: f32 = if graphs.len() > 1 { 70.0 } else { 0.0 }
+                if named > 0.0 { v.text_box("name", graphs[n].name, .Fixed(named - 8.0), .Hug, st.muted) }
+                v.row("graph", ui.Box { w: .Fixed(LOAD_W - named), h: .Fixed(height), style: back }) { mut v =>
+                    let steps = graphs[n].steps
+                    let all = [throughput(x) for x in steps]
+                    let span = vismon.history.LOAD_SPAN
+                    let axes = Axes { since: now.to_i64() - span.to_i64(), span, top: rate_ceiling(largest(all)), width: LOAD_W - named, height }
+                    area(axes, steps, all, st.ink.gpu, mut v)
+                    area(axes, steps, [((x.rates.read ?? 0) + (x.rates.down ?? 0)).to_f64() for x in steps], st.ink.ram, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn area(axes: Axes, steps: Vec<vismon.history.Step>, tops: Vec<f64>, color: ui.Color, mut v: ui.View<Msg>) {
+    for r in runs(axes, steps, tops) {
+        if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, axes.height - r.h, r.w + 0.7, r.h), fill: color }) }
+    }
+}
+
+/// A power of two of bytes a second, of which there are at least 64 K so that idling looks idle.
+fn rate_ceiling(bytes: f64) -> f64 {
+    let top = 65_536.0
+    while top < bytes { top *= 2.0 }
+    top
+}

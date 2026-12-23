@@ -40,10 +40,9 @@ Use these terms in the UI and the code.
 | **Total** | A process plus all its living descendants | |
 | **App** | A process connected to the display server, plus its descendants down to the next app | see App detection |
 | **CPU** | Percent of one core, so 8 cores can reach 800% | `utime + stime` in `/proc/PID/stat` |
-
 | **Read, Write** | Bytes a process caused to be read from drives, or changed in files on them | `read_bytes`, and `write_bytes` less `cancelled_write_bytes`, in `/proc/PID/io` |
 | **Disk** | Read + Write | derived |
-| **Faults** | Times a process stopped to wait for memory to come from a drive or zswap | `majflt` in `/proc/PID/stat` |
+| **Faults** | Times a second a process stopped to wait for memory to come from a drive or zswap | `majflt` in `/proc/PID/stat` |
 | **Down, Up** | Bytes received and sent over connections that leave the machine | TCP counters, or a container's interfaces |
 | **Network** | Down + Up | derived |
 | **Local** | Bytes over connections that stay on the machine, both directions together | as above |
@@ -409,7 +408,8 @@ The main namespaces:
 - **`tree`**: groups a `Snapshot` into a `Forest` with totals, and turns that into rows by rollup, filter and sort. Pure.
 - **`history`**: records each snapshot's forest, and returns the steps of a graph. Pure.
 - **`sampler`**: runs the collector on one background thread. It takes a `Plan` (interval, visible rows) and returns finished snapshots.
-- **`window`**: the `ui` views, and the choice of interval. `pane.blood` holds the detail pane.
+- **`recent`**: turns readings of a counter into its change over the last few seconds. Pure.
+- **`window`**: the `ui` views, and the choice of interval. `pages.blood` holds what differs between the pages, and `pane.blood` the detail pane.
 - **`icons`**: finds and draws programs' icons, on a second background thread. Uses Blood's `svg` and `image` packages.
 - **`settings`**: the settings file, and the desktop's theme and icon theme.
 - **`signal`**: sends Quit and Kill.
@@ -473,7 +473,7 @@ At 5 ms of PSS time per tick, every readable process has a true PSS after about 
 3. **Detail pane.** History, graphs, Self/Total, Quit and Kill. Done.
 4. **Finish.** Group control with Parent and None modes, settings, themes, keyboard, flake. Done, except the one-hour run.
 
-5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them.
+5. **Pages.** Tabs, a page's own columns and sort, settings, and the machine-wide figures and graphs of drives and interfaces. Snapshot and `--dump` gain them. Done.
 6. **Disk.** Per-process and per-unit disk use, the Disk table, bars and pane.
 7. **Network.** Connections, owners, containers, the Network table, bars and pane.
 8. **Connections.** The list in the pane.

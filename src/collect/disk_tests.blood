@@ -1,0 +1,54 @@
+namespace vismon.disk
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// `/proc/diskstats` with a drive that has read and written so many sectors, a partition of it, and a
+/// card reader that was never used.
+priv fn drive(read: u64, written: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/diskstats", "259 0 nvme0n1 ${read / 8} 0 $read ${read / 4} ${written / 8} 0 $written $written 0 9 ${read * 2} 0 0\n259 1 nvme0n1p1 9 0 $read 9 9 0 $written 9 0 9 9 0 0\n8 0 sda 0 0 0 0 0 0 0 0 0 0 0 0 0\n")?
+}
+
+test "drives are physical, and their rates, latency and queue are averages" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/block/nvme0n1/device")?
+        std.sys.Fs.make_dir_all("/sys/block/sda/device")?
+        let d = Disk.new()
+        drive(800, 80)?
+        let first = d.machine(0, true)
+        assert first.drives.len() == 1 && first.drives[0].name == "nvme0n1"
+        assert first.read().is_none() && first.drives[0].write_latency.is_none()
+        drive(4800, 80)?
+        let m = d.machine(2 * SECOND, false)
+        // 4000 sectors in 2 s, as 500 requests that took 1000 ms, with 8000 ms of queueing.
+        assert m.read() == .Some(1_024_000) && m.write() == .Some(0)
+        let n = m.drives[0]
+        assert n.read_latency == .Some(2.0) && n.write_latency.is_none() && n.queue == .Some(4.0)
+        for s in 2..8 { let _ = d.machine(s * 2 * SECOND, false) }
+        assert d.machine(16 * SECOND, false).read() == .Some(0)
+    }
+}
+
+test "a drive whose counters go back starts again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/block/nvme0n1/device")?
+        let d = Disk.new()
+        drive(800, 80)?
+        let _ = d.machine(0, true)
+        drive(8, 0)?
+        assert d.machine(2 * SECOND, false).read().is_none()
+        drive(16, 0)?
+        assert d.machine(4 * SECOND, false).read() == .Some(2048)
+    }
+}
+
+test "a machine without drives has no figure, rather than 0" {
+    provide { std.sys.MemFs } {
+        let d = Disk.new()
+        assert d.machine(0, true).drives.is_empty() && d.machine(SECOND, false).read().is_none()
+    }
+}

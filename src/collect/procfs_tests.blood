@@ -67,3 +67,16 @@ test "disk_swap leaves out zram" {
     assert disk_swap(std.bytes.of_str("$head$zram$disk")) == 1140
     assert disk_swap(std.bytes.of_str("$head$zram")) == 0 && disk_swap(b"") == 0
 }
+
+test "drives reads each line's name, number and counters" {
+    let d = drives(b" 259       0 nvme0n1 100 7 2048 30 50 8 4096 90 1 60 120 5 5 5 5 9 9\n   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+    assert d.len() == 2 && d[1].name == "loop0" && d[1].device == "7:0"
+    assert d[0] == DriveLine { name: "nvme0n1", device: "259:0", count: DriveCount { reads: 100, read: 1_048_576, read_ms: 30, writes: 50, written: 2_097_152, write_ms: 90, queued_ms: 120 } }
+    assert drives(b"").is_empty()
+}
+
+test "links skips the headings and adds up errors and drops" {
+    let l = links(b"Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n wlan0:7000 60 1 2 0 0 0 0 900 8 4 8 0 0 0 0\n")
+    assert l.len() == 2 && l[0].name == "lo"
+    assert l[1] == LinkLine { name: "wlan0", count: LinkCount { down: 7000, up: 900, faults: 15 } }
+}

@@ -1,0 +1,14 @@
+/// Reads the kernel's files.
+namespace vismon.file
+
+@derive(Copy, Eq)
+pub enum Load { Read, Denied, Gone }
+
+/// Replaces `buf` with the file at `path`. A process can exit between any two reads, so `Gone` is
+/// ordinary.
+pub fn load(path: str, mut buf: std.bytes.Bytes) -> Load needs { std.sys.Fs } {
+    buf.clear()
+    try { std.sys.Fs.read_into(path, mut buf)?; .Read } catch {
+        std.sys.IoError { kind, .. } => if kind is .Denied { .Denied } else { .Gone }
+    }
+}

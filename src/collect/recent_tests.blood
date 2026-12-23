@@ -1,0 +1,34 @@
+namespace vismon.recent
+
+priv fn at(mut r: Recent<u64>, seconds: u64, total: u64) { r.push(seconds * SECOND, total) }
+
+test "a change spans the last 10 s of close readings" {
+    let r: Recent<u64> = Recent.over(10)
+    assert r.change().is_none() && r.latest().is_none()
+    at(mut r, 0, 100)
+    assert r.change().is_none()
+    for n in 1..20 { at(mut r, n * 2, 100 + n * 10) }
+    let c = r.change() ?? return ()
+    assert c.ns == 10 * SECOND && c.to - c.from == 50
+    let l = r.latest() ?? return ()
+    assert l.ns == 2 * SECOND && l.to - l.from == 10
+    assert r.marks.len() == 6
+}
+
+test "readings further apart than the span are compared with the one before" {
+    let r: Recent<u64> = Recent.over(10)
+    for n in 0..4 { at(mut r, n * 30, n * 7) }
+    let c = r.change() ?? return ()
+    assert c.ns == 30 * SECOND && c.to - c.from == 7
+}
+
+test "two readings at one moment have no change" {
+    let r: Recent<u64> = Recent.over(10)
+    at(mut r, 5, 1)
+    at(mut r, 5, 9)
+    assert r.change().is_none()
+}
+
+test "a rate is rounded" {
+    assert per_second(3, 2 * SECOND) == 2 && per_second(1, 3 * SECOND) == 0 && per_second(0, 1) == 0
+}

@@ -3,7 +3,11 @@
 namespace vismon.tree
 
 @derive(Copy, Eq, std.Json)
-pub enum Column { Name, Cpu, InRam, Ram, Gpu, Zswap, Swap }
+pub enum Column {
+    Name, Cpu, InRam, Ram, Gpu, Zswap, Swap
+    Disk, Read, Write, TotalRead, TotalWritten, Faults
+    Network, Down, Up, TotalDown, TotalUp, Local, Connections, Latency, Resent
+}
 
 /// `App` gives every app its own top-level row. `Parent` is the plain process tree, and `None` a
 /// flat list.
@@ -31,6 +35,8 @@ pub struct Usage {
     pub zswap: u64 = 0
     pub swap: u64 = 0
     pub partial: bool = false
+    /// Major page faults a second.
+    pub faults: Option<f64> = .None
 }
 
 pub fn Usage.in_ram(u: Usage) -> u64 { u.ram + (u.gpu ?? 0) + u.zswap }
@@ -242,7 +248,7 @@ pub fn holds_session(snap: vismon.collector.Snapshot, process: u64) -> bool {
 priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
-        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial }
+        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults }
         nodes.push(Node { own, total: own })
     }
     for i in 0..procs.len() {
@@ -256,14 +262,17 @@ priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, sp
 
 priv fn add(a: Usage, b: Usage) -> Usage {
     Usage {
-        cpu: if a.cpu is .Some(x) { .Some(x + (b.cpu ?? 0.0)) } else { b.cpu }
+        cpu: sum(a.cpu, b.cpu)
         ram: a.ram + b.ram
         gpu: if a.gpu is .Some(x) { .Some(x + (b.gpu ?? 0)) } else { b.gpu }
         zswap: a.zswap + b.zswap
         swap: a.swap + b.swap
         partial: a.partial || b.partial
+        faults: sum(a.faults, b.faults)
     }
 }
+
+priv fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(x) { .Some(x + (b ?? 0.0)) } else { b } }
 
 priv fn matches(p: vismon.collector.Process, needle: str) -> bool {
     needle.is_empty() || std.text.contains(std.text.lower(p.name), needle)
@@ -274,15 +283,20 @@ priv fn shown(n: Node, rollup: bool) -> Usage { if rollup { n.total } else { n.o
 
 priv fn compare(a: Usage, b: Usage, by: Column) -> std.Ordering {
     match by {
-        .Cpu => {
-            let x = a.cpu ?? 0.0
-            let y = b.cpu ?? 0.0
-            if x < y { .Less } else if x > y { .Greater } else { .Equal }
-        }
+        .Cpu => order(a.cpu, b.cpu)
+        .Faults => order(a.faults, b.faults)
         .Ram => a.ram.cmp(b.ram)
         .Gpu => (a.gpu ?? 0).cmp(b.gpu ?? 0)
         .Zswap => a.zswap.cmp(b.zswap)
         .Swap => a.swap.cmp(b.swap)
         .InRam | .Name => a.in_ram().cmp(b.in_ram())
+        _ => .Equal
     }
+}
+
+priv fn order(a: Option<f64>, b: Option<f64>) -> std.Ordering {
+    // Unknown comes after none.
+    let x = a ?? -1.0
+    let y = b ?? -1.0
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
 }

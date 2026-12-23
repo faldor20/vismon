@@ -1,0 +1,51 @@
+/// Turns totals that only ever grow, read at irregular times, into what happened over the last few
+/// seconds.
+namespace vismon.recent
+
+const SECOND: u64 = 1_000_000_000
+
+/// The readings of a total that are needed to say what it grew by in the last `span` nanoseconds.
+pub struct Recent<T> { priv marks: Vec<Mark<T>> = [], priv span: u64 }
+
+@derive(Copy)
+priv struct Mark<T> { at: u64, total: T }
+
+/// A total at two moments, `ns` apart.
+@derive(Copy)
+pub struct Change<T> { pub from: T, pub to: T, pub ns: u64 }
+
+pub fn Recent.over<T>(seconds: u64) -> Recent<T> { Recent { span: seconds * SECOND } }
+
+/// Adds a reading. Only one as old as the span is kept, or the one before this if that's older.
+pub fn Recent.push<T: std.Copy>(mut r: Recent<T>, at: u64, total: T) {
+    r.marks.push(Mark { at, total })
+    // Ticks come a little early or late, and one that's nearly old enough will do.
+    let old = at + r.span / 20
+    let spare: u64 = 0
+    while spare + 2 < r.marks.len() && r.marks[spare + 1].at + r.span <= old { spare += 1 }
+    if spare > 0 {
+        let from = r.marks[spare].at
+        r.marks.retain { m => m.at >= from }
+    }
+}
+
+/// The newest reading.
+pub fn Recent.last<T: std.Copy>(r: Recent<T>) -> Option<T> {
+    if r.marks.is_empty() { .None } else { .Some(r.marks[r.marks.len() - 1].total) }
+}
+
+/// The newest reading, and one from about the span before it. Nothing until there are two.
+pub fn Recent.change<T: std.Copy>(r: Recent<T>) -> Option<Change<T>> { r.since(0) }
+
+/// The last two readings.
+pub fn Recent.latest<T: std.Copy>(r: Recent<T>) -> Option<Change<T>> { r.since(r.marks.len().saturating_sub(2)) }
+
+priv fn Recent.since<T: std.Copy>(r: Recent<T>, first: u64) -> Option<Change<T>> {
+    if r.marks.len() < 2 { return .None }
+    let a = r.marks[first]
+    let b = r.marks[r.marks.len() - 1]
+    if b.at > a.at { .Some(Change { from: a.total, to: b.total, ns: b.at - a.at }) } else { .None }
+}
+
+/// `amount` in `ns` nanoseconds, as a rate a second.
+pub fn per_second(amount: u64, ns: u64) -> u64 { (amount.to_f64() * SECOND.to_f64() / ns.to_f64() + 0.5).to_u64() }

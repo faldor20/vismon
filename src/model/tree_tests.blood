@@ -161,3 +161,10 @@ test "durations use the largest unit that fits" {
     assert vismon.format.duration(21_600) == "6 h"
     assert vismon.format.duration(5 * 86_400) == "5 days"
 }
+
+test "amounts and rates of bytes keep to three digits" {
+    assert vismon.format.amount(0) == "0" && vismon.format.amount(9) == "<1 K"
+    assert vismon.format.amount(999 * 1024) == "999 K" && vismon.format.amount(1000 * 1024) == "1.0 M"
+    assert vismon.format.amount(10 * 1024 * 1024) == "10 M" && vismon.format.amount(1000 * 1024 * 1024) == "1.0 G"
+    assert vismon.format.rate(0) == "0" && vismon.format.rate(1_363_149) == "1.3 M/s"
+}

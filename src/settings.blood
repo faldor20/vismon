@@ -4,14 +4,26 @@ namespace vismon.settings
 @derive(Copy, Eq, std.Json)
 pub enum Theme { System, Light, Dark }
 
+/// How one page's table is arranged.
 @derive(Eq, std.Json)
-pub struct Settings {
-    pub group: vismon.tree.Group = .App
-    pub rollup: bool = true
+pub struct Layout {
     pub sort: vismon.tree.Column = .InRam
     pub descending: bool = true
     /// Columns left out of the table.
     pub hidden: Vec<vismon.tree.Column> = []
+}
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub page: vismon.collector.Page = .Memory
+    pub group: vismon.tree.Group = .App
+    pub rollup: bool = true
+    /// The Memory page's layout. It isn't a `Layout` because it was here before there were pages.
+    pub sort: vismon.tree.Column = .InRam
+    pub descending: bool = true
+    pub hidden: Vec<vismon.tree.Column> = []
+    pub disk: Layout = Layout { sort: .Disk }
+    pub network: Layout = Layout { sort: .Network }
     /// Seconds between samples while the window is focused.
     pub refresh: u64 = 2
     pub theme: Theme = .System

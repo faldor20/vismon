@@ -16,6 +16,16 @@ pub struct Step {
     /// The most seen at once during the step.
     pub peak_cpu: f64
     pub peak_in_ram: u64
+    pub rates: Rates = Rates {}
+}
+
+/// Traffic in bytes a second, each absent where it isn't known.
+@derive(Copy)
+pub struct Rates {
+    pub read: Option<u64> = .None
+    pub write: Option<u64> = .None
+    pub down: Option<u64> = .None
+    pub up: Option<u64> = .None
 }
 
 const SECOND: u64 = 1_000_000_000
@@ -49,6 +59,16 @@ priv struct Sample { ram: u32, gpu: u32, zswap: u32, swap: u32, cpu: u32 }
 
 const NO_GPU: u32 = std.u32.MAX
 const NO_CPU: u32 = std.u32.MAX
+const NO_RATE: u32 = std.u32.MAX
+
+/// Rates are kept in units of 16 bytes a second, to reach 68 GB/s, and rounded up so that none looks
+/// like nothing.
+priv fn pack_rate(bytes: Option<u64>) -> u32 { if bytes is .Some(n) { narrow((n + 15) / 16) } else { NO_RATE } }
+priv fn unpack_rate(packed: u32) -> Option<u64> { if packed == NO_RATE { .None } else { .Some(packed.to_u64() * 16) } }
+
+/// What a drive or an interface carried each way in one tick.
+@derive(Copy)
+priv struct Pair { into: u32, out: u32 }
 
 priv fn pack(u: vismon.tree.Usage) -> Sample {
     Sample {
@@ -100,6 +120,9 @@ pub struct History {
     priv minutes: Ring<u64> = ring(0, MINUTES)
     /// How busy the machine's cores were in each tick, packed like a sample's CPU.
     priv load: Ring<u32> = ring(0, TICKS)
+    /// What each drive and each interface carried in each tick.
+    priv drives: Map<str, Ring<Pair>> = Map.new()
+    priv links: Map<str, Ring<Pair>> = Map.new()
     /// The end of the first tick.
     priv began: u64 = 0
     /// The first tick of the minute that hasn't ended.
@@ -114,6 +137,8 @@ pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: v
     if tick == 0 { h.began = snap.at }
     h.ticks.push(snap.at)
     h.load.push(pack_cpu(snap.system.cpu))
+    meter(mut h.drives, tick, [(d.name.clone(), Pair { into: pack_rate(d.read_now), out: pack_rate(d.write_now) }) for d in snap.disk.drives])
+    meter(mut h.links, tick, [(l.name.clone(), Pair { into: pack_rate(l.down_now), out: pack_rate(l.up_now) }) for l in snap.network.links])
     let before = std.mem.take(mut h.tracks)
     for i in 0..snap.processes.len() {
         let key = snap.processes[i].key
@@ -128,6 +153,17 @@ pub fn History.record(mut h: History, snap: vismon.collector.Snapshot, forest: v
     }
 
     if snap.at - h.minute_began() >= MINUTE_NS { h.end_minute() }
+}
+
+/// Adds a tick to every graph in `rings`, and starts one for each new name. One that's missing from
+/// `now` gets a gap.
+priv fn meter(mut rings: Map<str, Ring<Pair>>, tick: u64, now: Vec<(str, Pair)>) {
+    for x in now { if !rings.contains(x.0) { rings.insert(x.0.clone(), ring(tick, TICKS)) } }
+    rings.for_each_mut { name, mut r =>
+        let pair = Pair { into: NO_RATE, out: NO_RATE }
+        for x in now { if x.0 == name { pair = x.1 } }
+        r.push(pair)
+    }
 }
 
 priv fn History.series(h: History, tick: u64) -> Series { Series { ticks: ring(tick, TICKS), minutes: ring(h.minutes.next, MINUTES) } }
@@ -218,7 +254,7 @@ pub fn History.steps(h: History, key: vismon.collector.Key, total: bool, range: 
     move out
 }
 
-/// The span of `History.load`. Even at one sample a second, every tick of it is still kept.
+/// The span of the machine's graphs. Even at one sample a second, every tick of it is still kept.
 pub const LOAD_SPAN: u64 = 300 * SECOND
 
 /// How busy the machine was over the last 5 minutes, oldest first, as percent of all cores together.
@@ -229,6 +265,29 @@ pub fn History.load(h: History) -> Vec<Step> {
         let to = h.ticks.at(n) ?? continue
         let cpu = unpack_cpu(h.load.at(n) ?? continue) ?? continue
         if to > since { out.push(Step { from: to - h.lasted(n), to, usage: vismon.tree.Usage { cpu: .Some(cpu) }, peak_cpu: cpu, peak_in_ram: 0 }) }
+    }
+    move out
+}
+
+/// What the drive called `name` read and wrote over the last 5 minutes, oldest first.
+pub fn History.drive(h: History, name: str) -> Vec<Step> {
+    [Step { rates: Rates { read: x.rates.read, write: x.rates.write }, ..x } for x in h.metered(h.drives.get_view(name) ?? return [])]
+}
+
+/// What the interface called `name` received and sent over the last 5 minutes, oldest first.
+pub fn History.link(h: History, name: str) -> Vec<Step> {
+    [Step { rates: Rates { down: x.rates.read, up: x.rates.write }, ..x } for x in h.metered(h.links.get_view(name) ?? return [])]
+}
+
+/// The steps of a pair of rates, in `read` and `write`.
+priv fn History.metered(h: History, r: Ring<Pair>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let since = h.now().saturating_sub(LOAD_SPAN)
+    for n in r.oldest()..r.next {
+        let to = h.ticks.at(n) ?? continue
+        let pair = r.at(n) ?? continue
+        let read = unpack_rate(pair.into) ?? continue
+        if to > since { out.push(Step { from: to - h.lasted(n), to, usage: vismon.tree.Usage {}, peak_cpu: 0.0, peak_in_ram: 0, rates: Rates { read: .Some(read), write: unpack_rate(pair.out) } }) }
     }
     move out
 }

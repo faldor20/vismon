@@ -42,3 +42,14 @@ test "the desktop's theme and icons are read from the portal" {
         assert icon_theme() == "Papirus-Dark"
     }
 }
+
+test "a file from before there were pages keeps its layout, for Memory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg/vismon")?
+        std.sys.Fs.write("/cfg/vismon/config.json", std.bytes.of_str("{\"group\":\"Parent\",\"rollup\":false,\"sort\":\"Swap\",\"descending\":false,\"hidden\":[\"Gpu\"],\"refresh\":5,\"theme\":\"Light\",\"compositor\":\"\"}"))?
+        let set = load()
+        assert set == Settings { group: .Parent, rollup: false, sort: .Swap, descending: false, hidden: [.Gpu], refresh: 5, theme: .Light }
+        assert set.page is .Memory && set.disk.sort is .Disk && set.network.sort is .Network
+    }
+}

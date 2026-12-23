@@ -103,3 +103,20 @@ test "the machine's CPU goes back 5 minutes, and says nothing where it wasn't me
     assert l.len() == 299 && l[0].to == 100 * SECOND && l[0].from == 99 * SECOND
     assert l[297].from == 396 * SECOND && l[298].from == 398 * SECOND && l[298].usage.cpu == .Some(39.9)
 }
+
+test "each drive and interface has a graph, with gaps while it's gone" {
+    let h = History.new()
+    for n in 0..5 {
+        let s = snap(400 + n * 2, 1, false)
+        if n != 2 { s.disk.drives = [vismon.disk.Drive { name: "sda", read_now: .Some(n * 100), write_now: .Some(5) }] }
+        if n > 2 { s.network.links = [vismon.network.Link { name: "sda", down_now: .Some(64), up_now: .Some(0) }] }
+        h.see(s, .None)
+    }
+    let d = h.drive("sda")
+    assert d.len() == 4 && d[2].from == 404 * SECOND && d[3].to == 408 * SECOND
+    // Kept in units of 16 bytes, rounded up.
+    assert d[3].rates.read == .Some(400) && d[3].rates.write == .Some(16) && d[0].rates.read == .Some(0)
+    let l = h.link("sda")
+    assert l.len() == 2 && l[1].rates.down == .Some(64) && l[1].rates.up == .Some(0) && l[1].rates.read.is_none()
+    assert h.drive("sdb").is_empty()
+}

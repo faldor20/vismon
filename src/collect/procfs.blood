@@ -13,6 +13,8 @@ pub struct Stat {
     /// Clock ticks after boot. With the PID, this identifies a process for good.
     pub start: u64
     pub rss_pages: u64
+    /// Page faults that waited for a drive or for zswap, its children's not included.
+    pub major_faults: u64 = 0
 }
 
 /// One DRM client's buffers, as seen through one descriptor.
@@ -151,6 +153,7 @@ pub fn stat(text: [u8]) -> Option<Stat> {
         match field {
             4 => s.ppid = n.to_u32()
             9 => s.kernel_thread = n & PF_KTHREAD != 0
+            12 => s.major_faults = n
             14 | 15 => s.cpu_ticks += n
             20 => s.threads = n.to_u32()
             22 => s.start = n
@@ -260,4 +263,65 @@ priv fn role(text: str) -> Option<str> {
 pub fn socket(link: str) -> Option<u64> {
     let rest = link.strip_prefix("socket:[") ?? return .None
     (try std.num.parse_u64(rest.strip_suffix("]") ?? "")).ok()
+}
+
+/// What a drive has done since boot. Sizes are bytes.
+@derive(Copy, Eq, Show)
+pub struct DriveCount { pub reads: u64, pub read: u64, pub read_ms: u64, pub writes: u64, pub written: u64, pub write_ms: u64, pub queued_ms: u64 }
+
+/// A line of `/proc/diskstats`. `device` is its number, as `io.stat` names it.
+@derive(Eq, Show)
+pub struct DriveLine { pub name: str, pub device: str, pub count: DriveCount }
+
+const SECTOR: u64 = 512
+
+/// `/proc/diskstats`, which lists partitions and layers over drives as well.
+pub fn drives(text: [u8]) -> Vec<DriveLine> {
+    let out: Vec<DriveLine> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        let name = std.text.from_utf8_lossy(column(line, 2))
+        if name.is_empty() { continue }
+        out.push(DriveLine {
+            name: move name, device: "${number(column(line, 0))}:${number(column(line, 1))}"
+            count: DriveCount {
+                reads: number(column(line, 3)), read: number(column(line, 5)) * SECTOR, read_ms: number(column(line, 6))
+                writes: number(column(line, 7)), written: number(column(line, 9)) * SECTOR, write_ms: number(column(line, 10))
+                queued_ms: number(column(line, 13))
+            }
+        })
+    }
+    move out
+}
+
+/// What an interface has carried since it appeared. `faults` are errors and drops both ways.
+@derive(Copy, Eq, Show)
+pub struct LinkCount { pub down: u64, pub up: u64, pub faults: u64 }
+
+@derive(Eq, Show)
+pub struct LinkLine { pub name: str, pub count: LinkCount }
+
+/// `/proc/net/dev`, or any process's.
+pub fn links(text: [u8]) -> Vec<LinkLine> {
+    let out: Vec<LinkLine> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        // The two heading lines have no colon.
+        let colon = std.bytes.rfind_byte(line, ':') ?? continue
+        let rest = line[colon + 1..]
+        out.push(LinkLine {
+            name: std.text.from_utf8_lossy(line[..colon].trim_ascii())
+            count: LinkCount {
+                down: number(column(rest, 0)), up: number(column(rest, 8))
+                faults: number(column(rest, 2)) + number(column(rest, 3)) + number(column(rest, 10)) + number(column(rest, 11))
+            }
+        })
+    }
+    move out
 }

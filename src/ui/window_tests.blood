@@ -108,3 +108,23 @@ test "Zswap has no column, and can't be sorted by, where it isn't used" {
     s.receive(move snap)
     assert !s.shows(.Zswap) && s.choice.sort is .InRam
 }
+
+test "each page keeps its own sort and columns, and the rest is shared" {
+    let s = desktop()
+    s.press([.Move { by: 1 }, .Open, .Into, .Sort { by: .Ram }, .Column { by: .Swap }, .Page { to: .Disk }])
+    assert s.choice.sort is .Disk && s.shows(.Read) && s.hidden.is_empty()
+    assert s.selected is .Some(d) && d.key == key(10) && s.at() == "10" && s.rows.len() == 6
+    s.press([.Sort { by: .Write }, .Column { by: .Faults }, .Page { to: .Network }, .Filter { text: "p12" }])
+    assert s.choice.sort is .Network && s.rows.len() == 3
+    let set = s.settings()
+    assert set.page is .Network && set.sort is .Ram && set.hidden == [.Swap]
+    assert set.disk == vismon.settings.Layout { sort: .Write, hidden: [.Faults] } && set.network.sort is .Network
+    s.press([.Page { to: .Memory }])
+    assert s.choice.sort is .Ram && !s.shows(.Swap) && s.choice.filter == "p12"
+    assert State.restore(set, false).settings() == set
+}
+
+test "a page isn't sorted by a column it doesn't have" {
+    let set = vismon.settings.Settings { page: .Disk, disk: vismon.settings.Layout { sort: .Ram } }
+    assert State.restore(set, false).choice.sort is .Disk
+}

@@ -1,0 +1,90 @@
+/// What the machine sends and receives. Only interfaces with hardware behind them count: loopback,
+/// bridges, `veth` pairs and tunnels carry bytes that a physical one also carries, or that never leave.
+namespace vismon.network
+
+/// Rates are bytes a second, over the last 10 s unless they say otherwise, and absent until there
+/// are two readings.
+@derive(std.Json)
+pub struct Link {
+    pub name: str
+    pub down: Option<u64> = .None
+    pub up: Option<u64> = .None
+    /// Since the last tick, for the graph.
+    pub down_now: Option<u64> = .None
+    pub up_now: Option<u64> = .None
+    /// Errors and drops since vismon started.
+    pub faults: u64 = 0
+}
+
+/// The whole machine's traffic.
+@derive(std.Json)
+pub struct Machine {
+    /// The physical interfaces that are up.
+    pub links: Vec<Link> = []
+}
+
+/// All interfaces together.
+pub fn Machine.down(m: Machine) -> Option<u64> { sum([l.down for l in m.links]) }
+pub fn Machine.up(m: Machine) -> Option<u64> { sum([l.up for l in m.links]) }
+
+priv fn sum(xs: Vec<Option<u64>>) -> Option<u64> {
+    let out: Option<u64> = .None
+    for x in xs { if x is .Some(n) { out = .Some((out ?? 0) + n) } }
+    out
+}
+
+priv struct Tracked { recent: vismon.recent.Recent<vismon.procfs.LinkCount>, faults_before: u64 }
+
+pub struct Network {
+    /// Whether each interface is physical and up.
+    priv counted: Map<str, bool> = Map.new()
+    priv links: Map<str, Tracked> = Map.new()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Network.new() -> Network { Network {} }
+
+/// Reads the machine's figures. `rescan` looks again at which interfaces there are.
+pub fn Network.machine(mut n: Network, now: u64, rescan: bool) -> Machine needs { std.sys.Fs } {
+    if rescan { n.counted = Map.new() }
+    Machine { links: n.links(now) }
+}
+
+priv fn Network.links(mut n: Network, now: u64) -> Vec<Link> needs { std.sys.Fs } {
+    let out: Vec<Link> = []
+    let _ = vismon.file.load("/proc/net/dev", mut n.buf)
+    let before = std.mem.take(mut n.links)
+    for line in vismon.procfs.links(n.buf) {
+        if !n.counts(line.name) { continue }
+        let t = move before.remove(line.name) ?? Tracked { recent: vismon.recent.Recent.over(vismon.collector.RATE_S), faults_before: line.count.faults }
+        // An interface that went away and came back starts from zero.
+        if t.recent.last() is .Some(last) && (line.count.down < last.down || line.count.up < last.up || line.count.faults < last.faults) {
+            t = Tracked { recent: vismon.recent.Recent.over(vismon.collector.RATE_S), faults_before: 0 }
+        }
+        t.recent.push(now, line.count)
+        let link = Link { name: line.name.clone(), faults: line.count.faults.saturating_sub(t.faults_before) }
+        if t.recent.change() is .Some(c) {
+            link.down = .Some(vismon.recent.per_second(c.to.down - c.from.down, c.ns))
+            link.up = .Some(vismon.recent.per_second(c.to.up - c.from.up, c.ns))
+        }
+        if t.recent.latest() is .Some(c) {
+            link.down_now = .Some(vismon.recent.per_second(c.to.down - c.from.down, c.ns))
+            link.up_now = .Some(vismon.recent.per_second(c.to.up - c.from.up, c.ns))
+        }
+        out.push(move link)
+        n.links.insert(line.name.clone(), move t)
+    }
+    move out
+}
+
+priv fn Network.counts(mut n: Network, name: str) -> bool needs { std.sys.Fs } {
+    if n.counted.get_cloned(name) is .Some(known) { return known }
+    let counted = false
+    if std.sys.Fs.exists("/sys/class/net/$name/device") ?? false {
+        let state = std.sys.Fs.read_text("/sys/class/net/$name/operstate") ?? ""
+        // Some drivers never say, and leave it `unknown`.
+        counted = state.starts_with("up") || state.starts_with("unknown")
+    }
+    n.counted.insert(name.clone(), counted)
+    counted
+}
