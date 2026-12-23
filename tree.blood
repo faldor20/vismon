@@ -1,6 +1,5 @@
-/// Arranges a snapshot's processes into the rows of the table: grouped by app
-/// and parent, rolled up, sorted
-/// and filtered. Pure, apart from the `Order` it keeps between snapshots.
+/// Groups a snapshot's processes by app and parent, and arranges them into the rows of the table:
+/// rolled up, sorted and filtered. Pure, apart from the `Order` it keeps between snapshots.
 namespace memscope.tree
 
 @derive(Copy, Eq, std.Json)
@@ -68,36 +67,115 @@ priv struct Node {
     own: Usage
     total: Usage
     below: u64 = 0
-    matches: bool = false
-    kept: bool = false
 }
 
-/// The rows to show. `hold` keeps siblings in the order they already have; new ones go last.
-pub fn rows(snap: memscope.collector.Snapshot, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
-    let nodes = arranged(snap, choice.group)
-    let roots: Vec<u64> = [i for i in 0..nodes.len() if nodes[i].parent.is_none()]
-    let needle = std.text.lower(choice.filter.trim())
-    let found = walk(nodes, roots)
-    for i in 0..nodes.len() { nodes[i].matches = matches(snap.processes[i], needle) }
-    // Children come after their parents in `found`, so backwards every child is finished first.
-    for at in 0..found.len() {
-        let i = found[found.len() - 1 - at]
-        nodes[i].kept = nodes[i].kept || nodes[i].matches
-        if nodes[i].parent is .Some(up) {
-            nodes[up].total = add(nodes[up].total, nodes[i].total)
-            nodes[up].below += nodes[i].below + 1
-            nodes[up].kept = nodes[up].kept || nodes[i].kept
+/// A snapshot's processes grouped under their parents. Processes are known by their index in the
+/// snapshot.
+pub struct Forest {
+    priv nodes: Vec<Node> = []
+    priv roots: Vec<u64> = []
+    /// Every process, parents before children.
+    priv walk: Vec<u64> = []
+}
+
+pub fn Forest.new() -> Forest { Forest {} }
+
+pub fn Forest.of(snap: memscope.collector.Snapshot, group: Group) -> Forest {
+    let up = if group is .None { [Option<u64>.None for _ in snap.processes] } else { parents(snap) }
+    let f = Forest { nodes: link(snap.processes, up, group is .App) }
+    f.roots = [i for i in 0..f.nodes.len() if f.nodes[i].parent.is_none()]
+    f.walk = f.below_all(f.roots)
+    // Backwards, every child's total is finished before its parent's.
+    for at in 0..f.walk.len() {
+        let i = f.walk[f.walk.len() - 1 - at]
+        if f.nodes[i].parent is .Some(up) {
+            f.nodes[up].total = add(f.nodes[up].total, f.nodes[i].total)
+            f.nodes[up].below += f.nodes[i].below + 1
         }
     }
+    move f
+}
 
-    if !hold { order.rank.clear() }
-    arrange(mut roots, snap.processes, nodes, choice, mut order)
-    for i in found {
-        let children = std.mem.take(mut nodes[i].children)
-        arrange(mut children, snap.processes, nodes, choice, mut order)
-        nodes[i].children = move children
+/// `from` and everything below them, parents before children.
+priv fn Forest.below_all(f: Forest, from: Vec<u64>) -> Vec<u64> {
+    let out = from.clone()
+    let next: u64 = 0
+    while next < out.len() {
+        for c in f.nodes[out[next]].children { out.push(c) }
+        next += 1
     }
-    emit(snap.processes, nodes, roots, choice, !needle.is_empty())
+    move out
+}
+
+/// A process and its living descendants, parents before children.
+pub fn Forest.members(f: Forest, process: u64) -> Vec<u64> { f.below_all([process]) }
+
+/// What one process uses by itself.
+pub fn Forest.own(f: Forest, process: u64) -> Usage { f.nodes[process].own }
+
+/// What a process and its living descendants use together.
+pub fn Forest.total(f: Forest, process: u64) -> Usage { f.nodes[process].total }
+
+/// How many living descendants a process has.
+pub fn Forest.below(f: Forest, process: u64) -> u64 { f.nodes[process].below }
+
+/// The rows to show. `hold` keeps siblings in the order they already have; new ones go last.
+pub fn Forest.rows(f: Forest, procs: Vec<memscope.collector.Process>, choice: Choice, mut order: Order, hold: bool) -> Vec<Row> {
+    let needle = std.text.lower(choice.filter.trim())
+    let matched: Vec<bool> = [matches(p, needle) for p in procs]
+    // Those that match, or have a descendant that does.
+    let kept = matched.clone()
+    for at in 0..f.walk.len() {
+        let i = f.walk[f.walk.len() - 1 - at]
+        if kept[i] && f.nodes[i].parent is .Some(up) { kept[up] = true }
+    }
+    if !hold { order.rank.clear() }
+
+    let out: Vec<Row> = []
+    let stack: Vec<(u64, u64)> = []
+    f.stack_up(f.roots, 0, procs, choice, mut order, mut stack)
+    while stack.try_pop() is .Some(top) {
+        let i = top.0
+        let depth = top.1
+        if !kept[i] { continue }
+        let n = f.nodes[i]
+        let key = procs[i].key
+        let some_below = false
+        for c in n.children { if kept[c] { some_below = true } }
+        // While filtering, every branch with a match in it is open.
+        let branch: Branch = if !some_below { .Leaf } else if !needle.is_empty() || choice.expanded.contains(key) { .Open } else { .Closed }
+        let row = Row {
+            key, process: i, depth, branch
+            usage: shown(n, choice.rollup)
+            below: n.below
+            hidden: if !choice.rollup && branch is .Closed { .Some(n.total.in_ram() - n.own.in_ram()) } else { .None }
+            is_self: false
+            dimmed: !matched[i]
+        }
+        out.push(row)
+        if !(branch is .Open) { continue }
+        if choice.rollup && matched[i] {
+            out.push(Row { depth: depth + 1, branch: .Leaf, usage: n.own, below: 0, is_self: true, ..row })
+        }
+        f.stack_up(n.children, depth + 1, procs, choice, mut order, mut stack)
+    }
+    move out
+}
+
+/// Pushes siblings so that they pop in the order they're shown: the one they had, then by the
+/// chosen column, then by PID.
+priv fn Forest.stack_up(f: Forest, siblings: Vec<u64>, depth: u64, procs: Vec<memscope.collector.Process>, choice: Choice, mut order: Order, mut stack: Vec<(u64, u64)>) {
+    let sorted: Vec<(u64, u64)> = [(order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, i) for i in siblings]
+    sorted.sort_by { x, y =>
+        let i = x.1
+        let j = y.1
+        let by = if choice.sort is .Name { std.text.lower(procs[i].name).cmp(std.text.lower(procs[j].name)) } else {
+            compare(shown(f.nodes[i], choice.rollup), shown(f.nodes[j], choice.rollup), choice.sort)
+        }
+        x.0.cmp(y.0).then(if choice.descending { by.reverse() } else { by }).then(procs[i].key.pid.cmp(procs[j].key.pid))
+    }
+    for s in sorted { if s.0 == std.u64.MAX { order.rank.insert(procs[s.1].key, order.rank.len()) } }
+    for at in 0..sorted.len() { stack.push((sorted[sorted.len() - 1 - at].1, depth)) }
 }
 
 /// Processes that start whole sessions: init, the user's service manager, and the compositor with
@@ -154,15 +232,11 @@ pub fn origin(snap: memscope.collector.Snapshot, process: u64) -> str {
     move out
 }
 
-/// The process and everything below it that shares its row, parents before children.
-pub fn members(snap: memscope.collector.Snapshot, process: u64, group: Group) -> Vec<u64> {
-    walk(arranged(snap, group), [process])
-}
-
-/// Every process, linked to the one its row is under.
-priv fn arranged(snap: memscope.collector.Snapshot, group: Group) -> Vec<Node> {
-    let up = if group is .None { [Option<u64>.None for _ in snap.processes] } else { parents(snap) }
-    link(snap.processes, up, group is .App)
+/// Whether ending this process ends the session.
+pub fn holds_session(snap: memscope.collector.Snapshot, process: u64) -> bool {
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..snap.processes.len() { at.insert(snap.processes[i].key.pid, i) }
+    boundaries(snap.processes, at, snap.compositor).contains(snap.processes[process].key.pid)
 }
 
 priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
@@ -178,17 +252,6 @@ priv fn link(procs: Vec<memscope.collector.Process>, parents: Vec<Option<u64>>, 
         }
     }
     move nodes
-}
-
-/// Every node, parents before children.
-priv fn walk(nodes: Vec<Node>, roots: Vec<u64>) -> Vec<u64> {
-    let out = roots.clone()
-    let next: u64 = 0
-    while next < out.len() {
-        for c in nodes[out[next]].children { out.push(c) }
-        next += 1
-    }
-    move out
 }
 
 priv fn add(a: Usage, b: Usage) -> Usage {
@@ -222,57 +285,4 @@ priv fn compare(a: Usage, b: Usage, by: Column) -> std.Ordering {
         .Swap => a.swap.cmp(b.swap)
         .InRam | .Name => a.in_ram().cmp(b.in_ram())
     }
-}
-
-/// Sorts siblings: by the order they had, then by the chosen column, then by PID.
-priv fn arrange(mut siblings: Vec<u64>, procs: Vec<memscope.collector.Process>, nodes: Vec<Node>, choice: Choice, mut order: Order) {
-    let sorted: Vec<(u64, u64)> = []
-    for i in siblings { sorted.push((order.rank.get_cloned(procs[i].key) ?? std.u64.MAX, i)) }
-    sorted.sort_by { x, y =>
-        let i = x.1
-        let j = y.1
-        let by = if choice.sort is .Name { std.text.lower(procs[i].name).cmp(std.text.lower(procs[j].name)) } else {
-            compare(shown(nodes[i], choice.rollup), shown(nodes[j], choice.rollup), choice.sort)
-        }
-        x.0.cmp(y.0).then(if choice.descending { by.reverse() } else { by }).then(procs[i].key.pid.cmp(procs[j].key.pid))
-    }
-    siblings.clear()
-    for s in sorted {
-        siblings.push(s.1)
-        if s.0 == std.u64.MAX { order.rank.insert(procs[s.1].key, order.rank.len()) }
-    }
-}
-
-/// While filtering, every branch with a match in it is open and the rest is left out.
-priv fn emit(procs: Vec<memscope.collector.Process>, nodes: Vec<Node>, roots: Vec<u64>, choice: Choice, filtering: bool) -> Vec<Row> {
-    let out: Vec<Row> = []
-    let stack: Vec<(u64, u64)> = []
-    for at in 0..roots.len() { stack.push((roots[roots.len() - 1 - at], 0)) }
-    while stack.len() > 0 {
-        let top = stack[stack.len() - 1]
-        stack.truncate(stack.len() - 1)
-        let i = top.0
-        let depth = top.1
-        if !nodes[i].kept { continue }
-        let key = procs[i].key
-        let some_below = false
-        for c in nodes[i].children { if nodes[c].kept { some_below = true } }
-        let branch: Branch = if !some_below { .Leaf } else if filtering || choice.expanded.contains(key) { .Open } else { .Closed }
-        let row = Row {
-            key, process: i, depth, branch
-            usage: shown(nodes[i], choice.rollup)
-            below: nodes[i].below
-            hidden: if !choice.rollup && branch is .Closed { .Some(nodes[i].total.in_ram() - nodes[i].own.in_ram()) } else { .None }
-            is_self: false
-            dimmed: !nodes[i].matches
-        }
-        out.push(row)
-        if !(branch is .Open) { continue }
-        if choice.rollup && nodes[i].matches {
-            out.push(Row { depth: depth + 1, branch: .Leaf, usage: nodes[i].own, below: 0, is_self: true, ..row })
-        }
-        let n = nodes[i].children.len()
-        for at in 0..n { stack.push((nodes[i].children[n - 1 - at], depth + 1)) }
-    }
-    move out
 }

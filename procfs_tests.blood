@@ -49,3 +49,7 @@ test "display_name adds the role Chromium states" {
 }
 
 test "command joins arguments with spaces" { assert command(b"ls\0-l\0/tmp\0") == "ls -l /tmp" }
+
+test "a command with line breaks in it reads as one line" {
+    assert command(b"sh\0-c\0a\n\tb\0") == "sh -c a  b"
+}

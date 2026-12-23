@@ -10,3 +10,79 @@ test "the theme follows the desktop only when asked to" {
     assert State.restore(memscope.settings.Settings { theme: .Dark }, false).dark()
     assert !State.restore(memscope.settings.Settings { theme: .Light }, true).dark()
 }
+
+priv fn key(pid: u32) -> memscope.collector.Key { memscope.collector.Key { pid, start: pid.to_u64() } }
+
+/// A terminal (10) with a shell (11) running a build (12) and an app (20), beside another app (30).
+priv fn desktop() -> State {
+    let processes: Vec<memscope.collector.Process> = []
+    for (pid, ppid, app) in [(10u32, 5u32, true), (11, 10, false), (12, 11, false), (20, 11, true), (30, 5, true), (5, 1, false)] {
+        processes.push(memscope.collector.Process {
+            key: key(pid), ppid, name: "p$pid", command: "", unit: "", exe: "/$pid", app, own: true, threads: 1
+            cpu: .None, ram: 1000 - pid.to_u64(), swap: 0, zswap: 0, gpu: .None, gpu_purgeable: 0, vram: 0, partial: false
+        })
+    }
+    let s = State {}
+    s.receive(memscope.collector.Snapshot {
+        at: 0, uptime: 0, unit_cache: .None
+        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor: .Some(5), processes
+    })
+    move s
+}
+
+priv fn State.press(mut s: State, msgs: Vec<Msg>) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    for m in msgs { on(mut s, m.clone(), mut cmds) }
+}
+
+/// The cursor's PID, with `*` on a self row.
+priv fn State.at(s: State) -> str {
+    let i = s.marked() ?? return ""
+    "${s.rows[i].key.pid}${if s.rows[i].is_self { "*" } else { "" }}"
+}
+
+test "keys walk the tree, and an open pane follows" {
+    let s = desktop()
+    assert s.at() == ""
+    s.press([.Move { by: 1 }])
+    assert s.at() == "10"
+    s.press([.Into])
+    assert s.at() == "10" && s.rows.len() == 6
+    s.press([.Into])
+    assert s.at() == "10*"
+    s.press([.Open, .Move { by: 1 }])
+    assert s.at() == "11" && s.selected is .Some(d) && d.key == key(11) && d.total
+    s.press([.Out])
+    assert s.at() == "10"
+    s.press([.Out, .Out, .Move { by: 50 }])
+    assert s.at() == "30"
+    s.press([.Move { by: -50 }, .Close])
+    assert s.at() == "10" && s.selected.is_none()
+}
+
+test "Quit goes to one process and Kill to its row" {
+    let s = desktop()
+    assert s.victims(Ending { key: key(10), with: .Quit }) == [key(10)]
+    assert s.victims(Ending { key: key(10), with: .Kill }) == [key(10), key(11), key(12)]
+    s.press([.Group { by: .Parent }])
+    assert s.victims(Ending { key: key(10), with: .Kill }).len() == 4
+    s.press([.Group { by: .None }])
+    assert s.victims(Ending { key: key(10), with: .Kill }) == [key(10)]
+    assert s.victims(Ending { key: key(99), with: .Kill }).is_empty()
+}
+
+test "Kill always asks, and Quit only when it would end the session" {
+    let s = desktop()
+    s.press([.End { key: key(10), with: .Quit }])
+    assert s.ending.is_none() && s.sending.is_some()
+    s.sending = .None
+    s.press([.End { key: key(10), with: .Kill }])
+    assert s.ending.is_some() && s.sending.is_none()
+    s.press([.Cancel])
+    assert s.ending.is_none() && s.sending.is_none()
+    s.press([.End { key: key(5), with: .Quit }])
+    assert s.ending.is_some()
+    s.press([.Confirm])
+    assert s.ending.is_none() && s.sending.is_some()
+}

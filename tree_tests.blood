@@ -7,11 +7,12 @@ priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> memscope.collector.Sn
     for f in fakes {
         processes.push(memscope.collector.Process {
             key: memscope.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
-            ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, threads: 1
+            ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, own: true, threads: 1
             cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none()
         })
     }
     memscope.collector.Snapshot {
+        at: 0, uptime: 0, unit_cache: .None
         system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
         gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor, processes
     }
@@ -27,9 +28,11 @@ priv fn picture(rows: Vec<Row>) -> str {
     move out
 }
 
+priv fn arrange(s: memscope.collector.Snapshot, c: Choice, mut order: Order, hold: bool) -> Vec<Row> { Forest.of(s, c.group).rows(s.processes, c, mut order, hold) }
+
 priv fn see(s: memscope.collector.Snapshot, c: Choice) -> str {
     let order = Order {}
-    picture(rows(s, c, mut order, false))
+    picture(arrange(s, c, mut order, false))
 }
 
 priv fn open_all(s: memscope.collector.Snapshot) -> Set<memscope.collector.Key> {
@@ -53,7 +56,7 @@ test "with rollup off a parent shows only itself and says what it hides" {
     assert see(s, Choice { rollup: false }) == "20=200 10=100 "
     assert see(s, Choice { rollup: false, expanded: open_all(s) }) == "20=200 10=100 .11=320 ..12=5 .13=50 "
     let order = Order {}
-    let r = rows(s, Choice { rollup: false }, mut order, false)
+    let r = arrange(s, Choice { rollup: false }, mut order, false)
     assert r[1].below == 3
     assert r[1].hidden == .Some(375)
     assert r[0].hidden.is_none()
@@ -77,8 +80,9 @@ test "an app leaves whatever started it, unless that is the same program" {
     assert origin(s, 3) == "term › fish"
     assert origin(s, 6) == "web › app"
     for i in [0u64, 1, 2, 4, 5] { assert origin(s, i) == "" }
-    assert members(s, 0, .App) == [0, 1, 2] && members(s, 1, .App) == [1, 2]
-    assert members(s, 0, .Parent).len() == 7 && members(s, 0, .None) == [0]
+    let apps = Forest.of(s, .App)
+    assert apps.members(0) == [0, 1, 2] && apps.members(1) == [1, 2]
+    assert Forest.of(s, .Parent).members(0).len() == 7 && Forest.of(s, .None).members(0) == [0]
     assert see(s, Choice { group: .Parent }) == "10=1050 "
     assert see(s, Choice { group: .None, expanded: open_all(s) }) == "20=500 10=100 11=100 12=100 21=100 22=100 30=50 "
 }
@@ -98,7 +102,7 @@ test "the filter keeps dimmed ancestors, and matches names, commands and exact P
 test "sums skip what's unknown and carry the partial mark" {
     let s = snap([Fake { pid: 10, gpu: .None, cpu: .None }, Fake { pid: 11, ppid: 10, gpu: .Some(7), cpu: .Some(2.5), swap: 3, zswap: 1 }, Fake { pid: 20, gpu: .None, ram: 1 }], .None)
     let order = Order {}
-    let r = rows(s, Choice {}, mut order, false)
+    let r = arrange(s, Choice {}, mut order, false)
     assert r[0].usage.gpu == .Some(7)
     assert r[0].usage.cpu == .Some(2.5)
     assert r[0].usage.swap == 3 && r[0].usage.zswap == 1 && r[0].usage.in_ram() == 208
@@ -122,10 +126,10 @@ test "sorting by each column goes both ways" {
 test "a held order survives new values, and new processes join at the end" {
     let order = Order {}
     let c = Choice {}
-    let _ = rows(snap([Fake { pid: 10, ram: 300 }, Fake { pid: 11, ram: 200 }], .None), c, mut order, false)
+    let _ = arrange(snap([Fake { pid: 10, ram: 300 }, Fake { pid: 11, ram: 200 }], .None), c, mut order, false)
     let later = snap([Fake { pid: 10, ram: 1 }, Fake { pid: 11, ram: 200 }, Fake { pid: 12, ram: 900 }], .None)
-    assert picture(rows(later, c, mut order, true)) == "10=1 11=200 12=900 "
-    assert picture(rows(later, c, mut order, false)) == "12=900 11=200 10=1 "
+    assert picture(arrange(later, c, mut order, true)) == "10=1 11=200 12=900 "
+    assert picture(arrange(later, c, mut order, false)) == "12=900 11=200 10=1 "
 }
 
 test "sizes and percentages read well at the unit boundaries" {
@@ -139,4 +143,19 @@ test "sizes and percentages read well at the unit boundaries" {
     assert memscope.format.percent(0.0) == "0%"
     assert memscope.format.percent(0.42) == "0.4%"
     assert memscope.format.percent(104.6) == "105%"
+}
+
+test "a forest totals a process with its descendants" {
+    let f = Forest.of(family(), .App)
+    assert f.own(0).in_ram() == 100 && f.total(0).in_ram() == 475 && f.below(0) == 3
+    assert f.total(1).in_ram() == 325 && f.below(2) == 0
+}
+
+test "durations use the largest unit that fits" {
+    assert memscope.format.duration(0) == "0 s"
+    assert memscope.format.duration(125) == "2 min 5 s"
+    assert memscope.format.duration(600) == "10 min"
+    assert memscope.format.duration(3 * 3600 + 720) == "3 h 12 min"
+    assert memscope.format.duration(21_600) == "6 h"
+    assert memscope.format.duration(5 * 86_400) == "5 days"
 }

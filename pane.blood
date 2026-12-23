@@ -1,0 +1,271 @@
+/// The pane under the table: what one process has used over time, and the facts about it.
+namespace memscope.window
+
+/// The process the pane is open on. It outlives the process, so an exit doesn't close the pane.
+struct Selected {
+    key: memscope.collector.Key
+    /// Whether to count its descendants.
+    total: bool
+    /// As last seen alive.
+    process: memscope.collector.Process
+    parent: str = ""
+    origin: str = ""
+    unit_cache: Option<u64> = .None
+    exited: bool = false
+}
+
+fn Selected.refresh(mut d: Selected, snap: memscope.collector.Snapshot) {
+    let at = snap.find(d.key)
+    d.exited = at.is_none()
+    if at is .Some(i) {
+        let p = snap.processes[i]
+        d.process = p.clone()
+        d.origin = memscope.tree.origin(snap, i)
+        d.parent = ""
+        for up in snap.processes { if up.key.pid == p.ppid { d.parent = "${up.name} (${p.ppid})" } }
+        d.unit_cache = snap.unit_cache
+    }
+}
+
+const PLOT_H: f32 = 96.0
+const GUTTER: f32 = 46.0
+
+fn detail(d: Selected, s: State, uptime: u64, ram_total: u64, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    let steps = s.history.steps(d.key, d.total, s.range)
+    let span = s.range.span()
+    let since = s.history.now().to_i64() - span.to_i64()
+    let at = if s.cross is .Some(x) { std.num.min((span.to_f64() * x.to_f64()).to_i64(), span.to_i64()) } else { span.to_i64() }
+    // With no pointer over a graph the readings are the latest, which for an exited process is its last.
+    let read: Option<memscope.history.Step> = .None
+    for x in steps { if s.cross.is_none() || (x.from.to_i64() < since + at && since + at <= x.to.to_i64()) { read = .Some(x) } }
+    let when = if s.cross is .Some(_) { "${memscope.format.duration((span.to_i64() - at).to_u64() / 1_000_000_000)} ago" } else { "" }
+
+    let rule = v.style(ui.Style { bg: .Some(i.t.border) })
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+    titlebar(d, s, st, mut v)
+
+    let ram: Vec<f64> = [x.usage.ram.to_f64() for x in steps]
+    let gpu: Vec<f64> = [(x.usage.ram + (x.usage.gpu ?? 0)).to_f64() for x in steps]
+    let held: Vec<f64> = [x.usage.in_ram().to_f64() for x in steps]
+    let swap: Vec<f64> = [x.usage.swap.to_f64() for x in steps]
+    let peak: Vec<f64> = [x.peak_in_ram.to_f64() for x in steps]
+    let cpu: Vec<f64> = [x.usage.cpu ?? 0.0 for x in steps]
+    let peak_cpu: Vec<f64> = [x.peak_cpu for x in steps]
+    let averaged = s.range is .SixHours
+    let top = if s.whole_ram { ram_total.to_f64() } else { memory_ceiling(std.num.max(largest(peak), largest(swap))) }
+    let cpu_top = cpu_ceiling(largest(peak_cpu))
+    let width = (v.width() - 2.0 * PAD - 2.0 * GAP) / 2.0
+
+    v.row("graphs", ui.Box { gap: 2.0 * GAP }) { mut v =>
+        v.col("memory", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
+            v.row("read", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let u = if read is .Some(x) { x.usage } else { memscope.tree.Usage {} }
+                let some = read.is_some()
+                v.text_box("in", "In RAM  ${if some { memscope.format.size(u.in_ram()) } else { "" }}", .Fixed(98.0), .Hug, st.plain)
+                reading("ram", "RAM", if some { memscope.format.size(u.ram) } else { "" }, i.ram, false, .Fixed(90.0), st, mut v)
+                reading("gpu", "GPU", if u.gpu is .Some(g) { memscope.format.size(g) } else { "" }, i.gpu, false, .Fixed(90.0), st, mut v)
+                reading("zswap", "Zswap", if some { memscope.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v)
+                reading("swap", "Swap", if some { memscope.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(92.0), st, mut v)
+            }
+            let bands: Vec<Band> = [Band { color: i.swap, tops: move held }, Band { color: i.gpu, tops: move gpu }, Band { color: i.ram, tops: move ram }]
+            if averaged { bands.insert(0, Band { color: i.peak, tops: move peak }) ?? () }
+            let g = Plot { since, span, top, labels: (memscope.format.size(top.to_u64()), memscope.format.size((top / 2.0).to_u64())), width: width - GUTTER, peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.size(x.peak_in_ram)) } else { .Some("") } }
+            plot(g, steps, bands, .Some(Band { color: i.swap, tops: move swap }), s, st, mut v)
+        }
+        v.col("cpu", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
+            v.row("read", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                let now = if read is .Some(x) && x.usage.cpu is .Some(c) { memscope.format.percent(c) } else { "" }
+                v.text("cpu", "CPU  $now", st.plain)
+                v.spacer("gap", .Fill, .Hug)
+                v.text("when", when, st.muted)
+            }
+            let bands: Vec<Band> = [Band { color: i.cpu, tops: move cpu }]
+            if averaged { bands.insert(0, Band { color: i.peak, tops: move peak_cpu }) ?? () }
+            let g = Plot { since, span, top: cpu_top, labels: (memscope.format.percent(cpu_top), memscope.format.percent(cpu_top / 2.0)), width: width - GUTTER, peak: if !averaged { .None } else if read is .Some(x) { .Some(memscope.format.percent(x.peak_cpu)) } else { .Some("") } }
+            plot(g, steps, bands, .None, s, st, mut v)
+        }
+    }
+    v.col("about", ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("facts", facts(d, uptime), .Fill, .Fixed(18.0), st.muted)
+        v.text_box("command", d.process.command, .Fill, .Fixed(18.0), st.muted)
+    }
+}
+
+priv fn titlebar(d: Selected, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    let font = ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Center)
+    let on = v.style(ui.Style { bg: .Some(i.peak), color: .Some(i.t.text), radius: 4.0, pad: ui.Insets.zero(), font })
+    let off = v.style(ui.Style { color: .Some(i.t.muted), hover_color: .Some(i.t.text), radius: 4.0, pad: ui.Insets.zero(), font })
+    let group = v.style(ui.Style { bg: .Some(i.t.surface), radius: 5.0, pad: ui.Insets.all(2.0) })
+    v.row("title", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.text("name", d.process.name, st.strong)
+        v.text("pid", "pid ${d.key.pid}${if d.exited { ", exited" } else { "" }}", st.muted)
+        if !d.exited { endings(d, st, mut v) }
+        v.text_box("refused", s.refused, .Fill, .Hug, st.plain)
+        if s.history.has_total(d.key) {
+            v.row("whose", ui.Box { w: .Hug, style: group }) { mut v =>
+                v.button_box("self", "Self", .Fixed(48.0), .Fixed(20.0), if d.total { off } else { on }, .Select { key: d.key, total: false })
+                v.button_box("total", "Total", .Fixed(48.0), .Fixed(20.0), if d.total { on } else { off }, .Select { key: d.key, total: true })
+            }
+        }
+        v.row("scale", ui.Box { w: .Hug, style: group }) { mut v =>
+            v.button_box("fit", "Fit", .Fixed(40.0), .Fixed(20.0), if s.whole_ram { off } else { on }, .Scale { whole_ram: false })
+            v.button_box("whole", "Of all RAM", .Fixed(76.0), .Fixed(20.0), if s.whole_ram { on } else { off }, .Scale { whole_ram: true })
+        }
+        v.row("range", ui.Box { w: .Hug, style: group }) { mut v =>
+            v.button_box("1m", "1 min", .Fixed(48.0), .Fixed(20.0), if s.range is .Minute { on } else { off }, .Show { range: .Minute })
+            v.button_box("10m", "10 min", .Fixed(48.0), .Fixed(20.0), if s.range is .TenMinutes { on } else { off }, .Show { range: .TenMinutes })
+            v.button_box("6h", "6 h", .Fixed(48.0), .Fixed(20.0), if s.range is .SixHours { on } else { off }, .Show { range: .SixHours })
+        }
+        v.button_box("close", "✕", .Fixed(24.0), .Fixed(24.0), off, .Close)
+    }
+}
+
+/// Quit and Kill, away from the button that closes the pane.
+priv fn endings(d: Selected, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    if !d.process.own { v.text("theirs", "Runs as another user, so it can't be ended from here", st.muted); return () }
+    let font = ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Center)
+    let look = v.style(ui.Style { bg: .Some(i.t.surface), hover_bg: .Some(i.peak), border: .Some(i.t.border), border_w: 1.0, color: .Some(i.t.text), radius: 5.0, pad: ui.Insets.zero(), font })
+    v.button_box("quit", "Quit", .Fixed(48.0), .Fixed(24.0), look, .End { key: d.key, with: .Quit })
+    v.button_box("kill", "Kill", .Fixed(48.0), .Fixed(24.0), look, .End { key: d.key, with: .Kill })
+}
+
+/// Asks before ending more than one process, or the session.
+fn confirm(e: Ending, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let all = s.victims(e).len()
+    let name = if s.selected is .Some(d) { d.process.name.clone() } else { "" }
+    let verb = if e.with is .Quit { "Quit" } else { "Kill" }
+    let title = if all < 2 { "$verb $name?" } else if all == 2 { "$verb $name and 1 process under it?" } else { "$verb $name and ${all - 1} processes under it?" }
+    let cost = if s.holds_session(e.key) { "This ends your session, and everything running in it." } else { "Unsaved work is lost." }
+    ui.kit.dialog(mut v, "ending", true, title, kit(s.dark()), .Cancel) { mut v => answers(verb, cost, s.dark(), st, mut v) }
+}
+
+priv fn answers(verb: str, cost: str, dark: bool, st: Styles, mut v: ui.View<Msg>) {
+    v.text("cost", cost, st.plain)
+    v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+        v.spacer("gap", .Fill, .Hug)
+        ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, kit(dark), .Cancel)
+        ui.kit.button(mut v, "go", verb, ui.kit.ButtonStyle { kind: .Danger }, kit(dark), .Confirm)
+    }
+}
+
+/// A legend entry that also gives the value under the crosshair.
+priv fn reading(key: str, name: str, value: str, color: ui.Color, line: bool, w: ui.Sizing, st: Styles, mut v: ui.View<Msg>) {
+    let mark = v.style(ui.Style { bg: .Some(color), radius: if line { 1.0 } else { 2.0 } })
+    v.row(key, ui.Box { w, gap: 6.0, align: .Center }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed(if line { 12.0 } else { 9.0 }), h: .Fixed(if line { 2.0 } else { 9.0 }), style: mark })
+        v.text("text", "$name  $value", st.muted)
+    }
+}
+
+priv fn facts(d: Selected, uptime: u64) -> str {
+    let p = d.process
+    let out: Vec<str> = ["started ${memscope.format.duration(d.key.age(uptime))} ago"]
+    if !d.origin.is_empty() { out.push("from ${d.origin}") }
+    if !d.parent.is_empty() { out.push("parent ${d.parent}") }
+    out.push(if p.threads == 1 { "1 thread" } else { "${p.threads} threads" })
+    if p.gpu_purgeable > 0 { out.push("${memscope.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
+    if p.vram > 0 { out.push("${memscope.format.size(p.vram)} on the graphics card") }
+    // Last, as a unit's name can be too long to fit.
+    if !p.unit.is_empty() {
+        out.push(if d.unit_cache is .Some(size) { "${memscope.format.size(size)} of reclaimable file cache in ${p.unit}" } else { "in ${p.unit}" })
+    }
+    std.text.join(out, "   ")
+}
+
+/// One value for each step of a graph.
+priv struct Band { color: ui.Color, tops: Vec<f64> }
+
+/// `peak` is its reading, when the bands start with one.
+priv struct Plot { since: i64, span: u64, top: f64, labels: (str, str), width: f32, peak: Option<str> }
+
+/// Draws `bands` from the baseline up, each over the one before it, so a stack is given as running
+/// totals with the tallest first. Values are drawn as steps, not joined by slopes, so a graph shows
+/// how often it was really sampled.
+priv fn plot(g: Plot, steps: Vec<memscope.history.Step>, bands: Vec<Band>, line: Option<Band>, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let i = st.ink
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("plot", ui.Box { h: .Fixed(PLOT_H + 1.0) }) { mut v =>
+        v.col("axis", ui.Box { w: .Fixed(GUTTER) }) { mut v =>
+            v.text_box("top", g.labels.0, .Fixed(GUTTER - 8.0), .Fixed(16.0), st.num_faint)
+            v.spacer("gap", .Hug, .Fixed(PLOT_H / 2.0 - 23.0))
+            v.text_box("half", g.labels.1, .Fixed(GUTTER - 8.0), .Hug, st.num_faint)
+        }
+        v.col("area", ui.Box { w: .Fixed(g.width), h: .Fixed(PLOT_H + 1.0), style: clip }) { mut v =>
+            for n in 0..3 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, PLOT_H * n.to_f32() / 2.0, g.width, 1.0), fill: i.track }) }
+            for b in bands {
+                for r in runs(g, steps, b.tops) {
+                    // The overlap hides the seam between two edges that share a pixel.
+                    if r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, PLOT_H - r.h, r.w + 0.7, r.h), fill: b.color }) }
+                }
+            }
+            if line is .Some(b) && largest(b.tops) > 0.0 {
+                let across = runs(g, steps, b.tops)
+                // An outline first, as the line can cross an area of its own colour.
+                trace(across, 4.0, i.t.bg, mut v)
+                trace(across, 2.0, b.color, mut v)
+            }
+            if s.cross is .Some(x) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x * g.width, g.width - 1.0), 0.0, 1.0, PLOT_H), fill: i.t.text }) }
+        }
+        v.on_input { move e => match e.kind {
+            .Move => .Send(.Cross { at: .Some(std.num.max(0.0, std.num.min(e.x / g.width, 1.0))) })
+            .Leave => .Send(.Cross { at: .None })
+            _ => .Pass
+        } }
+    }
+    v.row("times", ui.Box { align: .Center }) { mut v =>
+        v.spacer("gutter", .Fixed(GUTTER), .Hug)
+        v.text_box("from", "${memscope.format.duration(g.span / 1_000_000_000)} ago", .Fixed(90.0), .Hug, st.muted)
+        v.spacer("before", .Fill, .Hug)
+        if g.peak is .Some(x) { reading("peak", "Peak", x, i.peak, false, .Fixed(100.0), st, mut v) }
+        v.spacer("gap", .Fill, .Hug)
+        v.text("to", "now", st.muted)
+    }
+}
+
+/// Draws a line `thick` wide along the tops of `across`, joining neighbours with uprights.
+priv fn trace(across: Vec<ui.Rect>, thick: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    for n in 0..across.len() {
+        let r = across[n]
+        let y = PLOT_H - r.h - thick / 2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, y, r.w + 0.7, thick), fill: color })
+        if n == 0 || r.x - across[n - 1].right() > 0.1 { continue }
+        let from = PLOT_H - across[n - 1].h - thick / 2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x - thick / 2.0, std.num.min(y, from), thick, (y - from).abs() + thick), fill: color })
+    }
+}
+
+/// The steps as boxes, `h` measured up from the baseline, with neighbours of the same height joined:
+/// most memory use is flat.
+priv fn runs(g: Plot, steps: Vec<memscope.history.Step>, tops: Vec<f64>) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let scale = g.width.to_f64() / g.span.to_f64()
+    let ended: u64 = 0
+    for n in 0..steps.len() {
+        let x0 = std.num.max((steps[n].from.to_i64() - g.since).to_f64() * scale, 0.0).to_f32()
+        let x1 = ((steps[n].to.to_i64() - g.since).to_f64() * scale).to_f32()
+        let h = ((std.num.min(tops[n] / g.top, 1.0) * PLOT_H.to_f64() * 2.0).round() / 2.0).to_f32()
+        let k = out.len()
+        if k > 0 && ended == steps[n].from && out[k - 1].h == h { out[k - 1].w = x1 - out[k - 1].x } else { out.push(ui.Rect.new(x0, 0.0, x1 - x0, h)) }
+        ended = steps[n].to
+    }
+    move out
+}
+
+priv fn largest(xs: Vec<f64>) -> f64 { xs.fold(0.0) { a, b => std.num.max(a, b) } }
+
+/// A power of two, so that half of it reads as a whole number too.
+priv fn memory_ceiling(kib: f64) -> f64 {
+    let top = 4096.0
+    while top < kib { top *= 2.0 }
+    top
+}
+
+priv fn cpu_ceiling(percent: f64) -> f64 {
+    for top in [10.0f64, 20.0, 50.0] { if percent <= top { return top } }
+    let top = 100.0
+    while top < percent { top *= 2.0 }
+    top
+}

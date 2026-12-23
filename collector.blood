@@ -26,6 +26,8 @@ pub struct Process {
     pub unit: str
     /// The program file it runs, empty when the kernel won't say.
     pub exe: str
+    /// Runs as the user memscope runs as.
+    pub own: bool
     /// Connected to the display server at some point since it started running `exe`.
     pub app: bool
     pub threads: u32
@@ -69,6 +71,10 @@ pub struct System {
 
 @derive(std.Json)
 pub struct Snapshot {
+    /// When it was taken, in nanoseconds of the monotonic clock.
+    pub at: u64
+    /// Seconds since boot, asleep or awake.
+    pub uptime: u64
     pub system: System
     /// GPU memory traced to a process.
     pub gpu_attributed: u64
@@ -79,8 +85,13 @@ pub struct Snapshot {
     pub sandboxed: bool
     /// The Wayland compositor's PID.
     pub compositor: Option<u32>
+    /// File cache charged to the selected process's unit, in KiB.
+    pub unit_cache: Option<u64>
     pub processes: Vec<Process>
 }
+
+/// The process's index in `processes`, while it lives.
+pub fn Snapshot.find(s: Snapshot, key: Key) -> Option<u64> { s.processes.find_index { p => p.key == key } }
 
 const SECOND: u64 = 1_000_000_000
 /// How often to look for new apps, and for DRM descriptors and sockets in processes whose descriptor
@@ -232,7 +243,13 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     for p in procs {
         if p.own && p.tried.is_some() { own += 1; if p.denied { refused += 1 } }
     }
+    let unit_cache: Option<u64> = .None
+    for p in procs { if focus.selected == .Some(p.key) { unit_cache = c.measure_unit_cache(p) } }
+    let _ = load("/proc/uptime", mut c.buf)
     let snap = Snapshot {
+        at: now
+        uptime: memscope.procfs.uptime(c.buf)
+        unit_cache
         system: machine
         gpu_attributed: attributed
         zswap_attributed
@@ -474,6 +491,18 @@ priv fn Collector.group_of(mut c: Collector, path: str, mut groups: Vec<Group>, 
     found
 }
 
+/// Without `memory.stat`'s `file`, which includes tmpfs: only the cache can be given up.
+priv fn Collector.measure_unit_cache(mut c: Collector, p: Tracked) -> Option<u64> needs { std.sys.Fs } {
+    let at = p.cgroup.find("/${p.unit}") ?? return .None
+    if p.unit.is_empty() { return .None }
+    let path = p.cgroup[..at + 1 + p.unit.len()]
+    if !(load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read) { return .None }
+    .Some((memscope.procfs.counter(c.buf, b"active_file") + memscope.procfs.counter(c.buf, b"inactive_file")) / 1024)
+}
+
+/// How many seconds ago a process started.
+pub fn Key.age(k: Key, uptime: u64) -> u64 { uptime.saturating_sub(k.start / TICKS_PER_SECOND) }
+
 priv fn parent(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
 
 priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss } }
@@ -484,7 +513,7 @@ priv fn Tracked.report(p: Tracked) -> Process {
     let up = m.ram + p.rss
     Process {
         key: p.key, ppid: p.ppid, threads: p.threads, cpu: p.cpu
-        name: p.name.clone(), command: p.command.clone(), unit: p.unit.clone(), exe: p.exe.clone(), app: p.app
+        name: p.name.clone(), command: p.command.clone(), unit: p.unit.clone(), exe: p.exe.clone(), app: p.app, own: p.own
         ram: if up > m.rss { up - m.rss } else { 0 }
         swap: m.swap
         // `swap` can have fallen since the pool was shared out.

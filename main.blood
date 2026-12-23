@@ -12,7 +12,7 @@ fn dump() needs { std.sys.Host, memscope.display.Display } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, memscope.sampler.Wake, memscope.display.Netlink, memscope.display.Display.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, memscope.sampler.Wake, memscope.display.Netlink, memscope.signal.Pidfd, memscope.display.Display.Kernel, std.tasks.Tasks = std.tasks.PoolTasks } {
         if std.os.args().contains("--dump") { dump() } else { 
             let set = memscope.settings.load()
             memscope.window.run(set, memscope.collector.find_compositor(set.compositor))

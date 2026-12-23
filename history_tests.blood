@@ -1,0 +1,91 @@
+namespace memscope.history
+
+priv const PARENT: memscope.collector.Key = memscope.collector.Key { pid: 10, start: 10 }
+priv const CHILD: memscope.collector.Key = memscope.collector.Key { pid: 11, start: 11 }
+
+/// A snapshot `at` seconds in, of a parent holding `ram`, and a child holding 5 while it lives.
+priv fn snap(at: u64, ram: u64, child: bool) -> memscope.collector.Snapshot {
+    let processes: Vec<memscope.collector.Process> = []
+    for key in [PARENT, CHILD] {
+        if key == CHILD && !child { continue }
+        processes.push(memscope.collector.Process {
+            key, ppid: if key == CHILD { 10 } else { 1 }, name: "", command: "", unit: "", exe: "", app: false, own: true, threads: 1
+            cpu: .Some(ram.to_f64()), ram: if key == CHILD { 5 } else { ram }, swap: 0, zswap: 0, gpu: .None, gpu_purgeable: 0, vram: 0, partial: false
+        })
+    }
+    memscope.collector.Snapshot {
+        at: at * SECOND, uptime: at, unit_cache: .None
+        system: memscope.collector.System { total: 0, available: 0, apps: 0, gpu: 0, gpu_estimated: false, kernel: 0, zswap: 0, cache: 0, free: 0, other: 0, swap_total: 0, swap_free: 0, swap_compressed: 0, swap_on_disk: 0 }
+        gpu_attributed: 0, zswap_attributed: 0, sandboxed: false, compositor: .None, processes
+    }
+}
+
+priv fn History.see(mut h: History, s: memscope.collector.Snapshot, keep: Option<memscope.collector.Key>) { h.record(s, memscope.tree.Forest.of(s, .App), keep) }
+
+/// Steps as text: when each starts and ends in seconds, and its RAM.
+priv fn picture(steps: Vec<Step>) -> str {
+    let out = ""
+    for s in steps { out.push("${s.from / SECOND}-${s.to / SECOND}=${s.usage.ram} ") }
+    move out
+}
+
+test "steps span the time between samples, however long that was" {
+    let h = History.new()
+    h.see(snap(100, 1, false), .None)
+    h.see(snap(102, 2, false), .None)
+    h.see(snap(112, 3, false), .None)
+    assert picture(h.steps(PARENT, false, .Minute)) == "100-100=1 100-102=2 102-112=3 "
+    assert h.steps(PARENT, false, .Minute)[2].usage.gpu.is_none()
+    assert h.steps(PARENT, false, .Minute)[2].usage.cpu == .Some(3.0)
+}
+
+test "a total starts with the first child, falls back to the process's own use before, and outlives the child" {
+    let h = History.new()
+    h.see(snap(100, 1, false), .None)
+    assert !h.has_total(PARENT)
+    h.see(snap(102, 1, true), .None)
+    h.see(snap(104, 1, false), .None)
+    assert h.has_total(PARENT) && !h.has_total(CHILD)
+    assert picture(h.steps(PARENT, true, .Minute)) == "100-100=1 100-102=6 102-104=1 "
+    assert picture(h.steps(PARENT, false, .Minute)) == "100-100=1 100-102=1 102-104=1 "
+}
+
+test "an exited process is forgotten unless it's kept, and then its graph stops" {
+    let h = History.new()
+    h.see(snap(100, 1, true), .Some(CHILD))
+    h.see(snap(102, 1, false), .Some(CHILD))
+    assert picture(h.steps(CHILD, false, .Minute)) == "100-100=5 "
+    h.see(snap(104, 1, false), .None)
+    assert h.steps(CHILD, false, .Minute).is_empty()
+}
+
+test "old ticks leave the short ranges, and the buffers stay bounded" {
+    let h = History.new()
+    for n in 0..1000 { h.see(snap(n * 2, n, false), .None) }
+    let minute = h.steps(PARENT, false, .Minute)
+    assert minute.len() == 30 && minute[0].usage.ram == 970 && minute[29].usage.ram == 999
+    let ten = h.steps(PARENT, false, .TenMinutes)
+    assert ten.len() == 300 && ten[0].usage.ram == 700 && ten[0].to - ten[0].from == 2 * SECOND
+}
+
+test "six hours are minutes, averaged by time, with the peak kept" {
+    let h = History.new()
+    h.see(snap(0, 100, false), .None)
+    // 50 s at 10, then 10 s at 70.
+    for n in 1..6 { h.see(snap(n * 10, 10, false), .None) }
+    h.see(snap(60, 70, false), .None)
+    h.see(snap(90, 40, false), .None)
+    let s = h.steps(PARENT, false, .SixHours)
+    assert picture(s) == "0-60=20 60-90=40 "
+    assert s[0].peak_in_ram == 100 && s[0].peak_cpu == 100.0
+    for n in 0..500 { h.see(snap(150 + n * 60, 1, false), .None) }
+    assert h.steps(PARENT, false, .SixHours).len() == 360
+}
+
+test "stored CPU rounds to the same percentage as the live figure" {
+    let s = snap(100, 0, false)
+    s.processes[0].cpu = .Some(6.46)
+    let h = History.new()
+    h.see(s, .None)
+    assert memscope.format.percent(h.steps(PARENT, false, .Minute)[0].usage.cpu ?? 0.0) == memscope.format.percent(6.46)
+}

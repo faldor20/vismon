@@ -1,4 +1,4 @@
-/// The window: a bar for the whole machine's memory above a tree of processes.
+/// The window: a bar for the whole machine's memory, a tree of processes, and a pane on one of them.
 namespace memscope.window
 
 @derive(Copy, Eq) pub enum Win { Main }
@@ -14,14 +14,42 @@ pub enum Msg {
     Refresh { seconds: u64 }
     Theme { to: memscope.settings.Theme }
     Column { by: memscope.tree.Column }
+    /// Opens the pane on a process, counting its descendants when `total` is set.
+    Select { key: memscope.collector.Key, total: bool }
+    Close
+    Show { range: memscope.history.Range }
+    Scale { whole_ram: bool }
+    /// Where the pointer is over the graphs, as a fraction of their width.
+    Cross { at: Option<f32> }
+    /// Moves the cursor by this many rows.
+    Move { by: i64 }
+    /// Opens the cursor's row, or goes to its first child.
+    Into
+    /// Closes the cursor's row, or goes to its parent.
+    Out
+    /// Opens the pane on the cursor's row.
+    Open
+    FocusFilter
+    LeaveFilter { clear: bool }
+    /// Asks before sending the signal where that is needed.
+    End { key: memscope.collector.Key, with: memscope.signal.Signal }
+    Confirm
+    Cancel
     /// For controls that exist only to be hovered.
     Nothing
 }
+
+/// The row that keys act on. `is_self` picks a parent's self row, where it has one.
+@derive(Copy, Eq) priv struct Cursor { key: memscope.collector.Key, is_self: bool }
+
+/// A signal and the process it was asked for.
+@derive(Copy) struct Ending { key: memscope.collector.Key, with: memscope.signal.Signal }
 
 pub struct State {
     snap: Option<memscope.collector.Snapshot> = .None
     choice: memscope.tree.Choice = memscope.tree.Choice {}
     order: memscope.tree.Order = memscope.tree.Order.new()
+    forest: memscope.tree.Forest = memscope.tree.Forest.new()
     rows: Vec<memscope.tree.Row> = []
     hidden: Vec<memscope.tree.Column> = []
     refresh: u64 = 2
@@ -32,6 +60,25 @@ pub struct State {
     configuring: bool = false
     /// Why the last change to the settings wasn't saved.
     unsaved: str = ""
+    history: memscope.history.History = memscope.history.History.new()
+    selected: Option<Selected> = .None
+    range: memscope.history.Range = .TenMinutes
+    /// Whether the memory graph's full height is all the machine's RAM.
+    whole_ram: bool = false
+    cross: Option<f32> = .None
+    cursor: Option<Cursor> = .None
+    /// The cursor's row has to be scrolled into view.
+    reveal: bool = false
+    /// The filter has keyboard focus.
+    typing: bool = false
+    /// Waiting for the user to confirm.
+    ending: Option<Ending> = .None
+    /// Confirmed, and about to be sent.
+    sending: Option<Ending> = .None
+    /// Why the last signal failed.
+    refused: str = ""
+    /// How tall the table was last drawn.
+    table_h: f32 = 0.0
     /// Written while drawing, the only time the hovered row is known.
     over_rows: std.cell.Cell<bool> = std.cell.Cell.new(false)
 }
@@ -59,7 +106,7 @@ const UNFOCUSED: std.time.Duration = std.time.millis(5000)
 const HIDDEN: std.time.Duration = std.time.millis(10_000)
 
 /// Opens the window and runs until it closes.
-pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, memscope.sampler.Wake, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, memscope.display.Display } {
+pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.WindowHost, std.tasks.Tasks, memscope.sampler.Wake, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, memscope.display.Display } {
     let plans: std.sync.Channel<memscope.sampler.Plan> = std.sync.Channel.unbounded()
     let snapshots: std.sync.Channel<memscope.collector.Snapshot> = std.sync.Channel.unbounded()
     scope {
@@ -75,7 +122,7 @@ pub fn run(set: memscope.settings.Settings, compositor: Option<u32>) needs { ui.
     std.sync.Channel.release(move snapshots)
 }
 
-priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memscope.sampler.Plan>, snapshots: std.sync.Channel<memscope.collector.Snapshot>) needs { ui.WindowHost, memscope.signal.Pidfd, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     let s = State.restore(set, memscope.settings.prefers_dark())
@@ -86,6 +133,8 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
             s.receive(move snap)
             r.invalidate(.Main)
         }
+        if s.sending is .Some(e) { s.sending = .None; s.refused = s.end(e) }
+        if track(mut r, mut s) { r.invalidate(.Main) }
         let window = r.window_handle(.Main)
         if s.settings() != saved {
             saved = s.settings()
@@ -93,11 +142,49 @@ priv fn interact(set: memscope.settings.Settings, plans: std.sync.Channel<memsco
         }
         let interval = pace(mut r, std.time.millis(1000 * s.refresh.to_i64()))
         let visible: Vec<memscope.collector.Key> = [row.key for row in s.rows]
-        if interval != asked.interval || window != asked.window || visible != asked.focus.visible {
-            asked = memscope.sampler.Plan { interval, window, focus: memscope.collector.Focus { visible } }
+        let selected: Option<memscope.collector.Key> = if s.selected is .Some(d) && !d.exited { .Some(d.key) } else { .None }
+        if interval != asked.interval || window != asked.window || selected != asked.focus.selected || visible != asked.focus.visible {
+            asked = memscope.sampler.Plan { interval, window, focus: memscope.collector.Focus { selected, visible } }
             let _ = plans.try_send(asked.clone())
         }
     }
+}
+
+priv fn filter_id() -> ui.Id { ui.key("window").child("root").child("tools").child("filter") }
+priv fn table_id() -> ui.Id { ui.key("window").child("root").child("rows") }
+
+/// Notes whether the filter is focused, and scrolls to the cursor's row if it moved. Returns whether
+/// to draw again. `ui` has messages for neither, only the window's own state.
+priv fn track(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool {
+    let at = r.find_slot(.Main) ?? return false
+    let changed = false
+    if move r.take_slot(at) is .Some(w) {
+        let typing = w.session.scene.focused() == filter_id()
+        changed = typing != s.typing
+        s.typing = typing
+        if w.session.scene.rect_of(table_id()) is .Some(rect) {
+            // Opening the pane makes the table shorter, which can cover the row it was opened on.
+            let shorter = rect.h < s.table_h
+            s.table_h = rect.h
+            if s.reveal || shorter { if s.marked() is .Some(row) {
+                let top = ROW_H * row.to_f32()
+                let shown = w.session.scene.scroll_of(table_id())
+                let by = if top < shown { top - shown } else { std.num.max(top + ROW_H - rect.h - shown, 0.0) }
+                let most = std.num.max(ROW_H * s.rows.len().to_f32() - rect.h, 0.0)
+                let now = w.session.scene.now_ns
+                if by != 0.0 && w.session.scene.eph.scroll_by(table_id(), by, most, now) { changed = true }
+            } }
+            s.reveal = false
+        }
+        r.restore_slot(at, move w)
+    }
+    changed
+}
+
+/// Sends the signal, and returns why the kernel refused.
+priv fn State.end(s: State, e: Ending) -> str needs { memscope.signal.Pidfd, std.sys.Fs } {
+    for key in s.victims(e) { if memscope.signal.send(key, e.with) is .Some(why) { return why } }
+    ""
 }
 
 /// How often to sample. Wayland doesn't say when a window is hidden, but the compositor stops
@@ -110,15 +197,59 @@ priv fn pace(mut r: ui.app.Runner<Win, Msg>, focused: std.time.Duration) -> std.
 }
 
 pub fn State.receive(mut s: State, move snap: memscope.collector.Snapshot) {
+    s.forest = memscope.tree.Forest.of(snap, s.choice.group)
+    let keep: Option<memscope.collector.Key> = if s.selected is .Some(d) { .Some(d.key) } else { .None }
+    // The pane has totals in the flat list too.
+    if s.choice.group is .None { s.history.record(snap, memscope.tree.Forest.of(snap, .App), keep) } else { s.history.record(snap, s.forest, keep) }
+    if move s.selected.take() is .Some(d) { d.refresh(snap); s.selected = .Some(move d) }
     s.snap = .Some(move snap)
     s.arrange(s.over_rows.get())
 }
 
 priv fn State.arrange(mut s: State, hold: bool) {
-    if s.snap is .Some(snap) { s.rows = memscope.tree.rows(snap, s.choice, mut s.order, hold) }
+    if s.snap is .Some(snap) { s.rows = s.forest.rows(snap.processes, s.choice, mut s.order, hold) }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+/// The cursor's row.
+pub fn State.marked(s: State) -> Option<u64> {
+    let c = s.cursor?
+    let near: Option<u64> = .None
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.key != c.key { continue }
+        if r.is_self == c.is_self { return .Some(i) }
+        near = .Some(i)
+    }
+    near
+}
+
+/// Puts the cursor on a row. An open pane follows it.
+priv fn State.go(mut s: State, row: u64) {
+    if row >= s.rows.len() { return () }
+    let to = s.rows[row]
+    s.cursor = .Some(Cursor { key: to.key, is_self: to.is_self })
+    s.reveal = true
+    if s.selected.is_some() { s.select(to.key, s.counts_all(to)) }
+}
+
+/// Whether a row's figures include its descendants.
+priv fn State.counts_all(s: State, row: memscope.tree.Row) -> bool { s.choice.rollup && !row.is_self && !(s.choice.group is .None) }
+
+/// What a signal goes to, parents first so that none can restart a child. Empty once the process has
+/// exited.
+pub fn State.victims(s: State, e: Ending) -> Vec<memscope.collector.Key> {
+    if s.snap is .Some(snap) && snap.find(e.key) is .Some(i) {
+        if e.with is .Quit { return [e.key] }
+        return [snap.processes[n].key for n in s.forest.members(i)]
+    }
+    []
+}
+
+fn State.holds_session(s: State, key: memscope.collector.Key) -> bool {
+    if s.snap is .Some(snap) && snap.find(key) is .Some(i) { memscope.tree.holds_session(snap, i) } else { false }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // Only a new sort may move rows the pointer is over.
     let hold = true
     match move msg {
@@ -130,7 +261,11 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .Toggle { key } => { if !s.choice.expanded.remove(key) { s.choice.expanded.insert(key) } }
         .Filter { text } => s.choice.filter = move text
         .Rollup => { s.choice.rollup = !s.choice.rollup; hold = false }
-        .Group { by } => { s.choice.group = by; hold = false }
+        .Group { by } => {
+            s.choice.group = by
+            if s.snap is .Some(snap) { s.forest = memscope.tree.Forest.of(snap, by) }
+            hold = false
+        }
         .Settings => { s.configuring = !s.configuring; return () }
         .Refresh { seconds } => { s.refresh = seconds; return () }
         .Theme { to } => { s.theme = to; return () }
@@ -140,9 +275,73 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.hidden = move kept
             return ()
         }
+        .Select { key, total } => { s.select(key, total); return () }
+        .Close => { s.selected = .None; s.cross = .None; s.refused = ""; return () }
+        .Show { range } => { s.range = range; return () }
+        .Scale { whole_ram } => { s.whole_ram = whole_ram; return () }
+        .Cross { at } => { s.cross = at; return () }
+        .Move { by } => {
+            let last = s.rows.len().to_i64() - 1
+            let to = if s.marked() is .Some(i) { i.to_i64() + by } else if by < 0 { last } else { 0 }
+            s.go(std.num.max(std.num.min(to, last), 0).to_u64())
+            return ()
+        }
+        .Into => {
+            let i = s.marked() ?? return ()
+            if s.rows[i].branch is .Open { s.go(i + 1); return () }
+            if s.rows[i].branch is .Closed { s.choice.expanded.insert(s.rows[i].key) }
+        }
+        .Out => {
+            let i = s.marked() ?? return ()
+            // The filter decides what is open while there is one.
+            if !(s.rows[i].branch is .Open && s.choice.filter.is_empty() && s.choice.expanded.remove(s.rows[i].key)) {
+                let up = i
+                while up > 0 && s.rows[up].depth >= s.rows[i].depth { up -= 1 }
+                if s.rows[up].depth < s.rows[i].depth { s.go(up) }
+                return ()
+            }
+        }
+        .Open => {
+            let i = s.marked() ?? (if s.rows.is_empty() { return () } else { 0 })
+            let row = s.rows[i]
+            s.select(row.key, s.counts_all(row))
+            s.reveal = true
+            cmds.focus(ui.Id.none())
+            return ()
+        }
+        .FocusFilter => { cmds.focus(filter_id()); return () }
+        .LeaveFilter { clear } => {
+            cmds.focus(ui.Id.none())
+            if !clear { return () }
+            s.choice.filter = ""
+        }
+        .End { key, with } => {
+            s.refused = ""
+            let e = Ending { key, with }
+            if with is .Kill || s.holds_session(key) { s.ending = .Some(e) } else { s.sending = .Some(e) }
+            return ()
+        }
+        .Confirm => { s.sending = s.ending; s.ending = .None; return () }
+        .Cancel => { s.ending = .None; return () }
         .Nothing => return ()
     }
     s.arrange(hold)
+}
+
+priv fn State.select(mut s: State, key: memscope.collector.Key, total: bool) {
+    s.cursor = .Some(Cursor { key, is_self: !total })
+    if move s.selected.take() is .Some(old) && old.key == key {
+        s.selected = .Some(Selected { total, ..move old })
+        return ()
+    }
+    if s.snap is .Some(snap) && snap.find(key) is .Some(i) {
+        let d = Selected { key, total, process: snap.processes[i].clone() }
+        d.refresh(snap)
+        // What was read for the process selected before isn't about this one.
+        d.unit_cache = .None
+        s.selected = .Some(move d)
+        s.refused = ""
+    }
 }
 
 pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
@@ -167,7 +366,7 @@ priv const COLUMNS: [Column; 6] = [
 ]
 
 /// RAM, GPU, kernel and swap were checked together for colour-blind separation on each background.
-priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, other: ui.Color, track: ui.Color }
+priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, other: ui.Color, track: ui.Color, cpu: ui.Color, peak: ui.Color }
 
 priv fn ink(dark: bool) -> Ink {
     if !dark {
@@ -176,6 +375,7 @@ priv fn ink(dark: bool) -> Ink {
             ram: ui.Color.from_rgb(0x1f6fd0, 1.0), gpu: ui.Color.from_rgb(0xd9530f, 1.0)
             kernel: ui.Color.from_rgb(0x008a6e, 1.0), swap: ui.Color.from_rgb(0x7a66d9, 1.0)
             cache: ui.Color.from_rgb(0xb4b4bb, 1.0), other: ui.Color.from_rgb(0x8b8b94, 1.0), track: ui.Color.from_rgb(0xe9e9ec, 1.0)
+            cpu: ui.Color.from_rgb(0x71717a, 1.0), peak: ui.Color.from_rgb(0xd4d4d8, 1.0)
         }
     }
     Ink {
@@ -183,6 +383,7 @@ priv fn ink(dark: bool) -> Ink {
         ram: ui.Color.from_rgb(0x338ced, 1.0), gpu: ui.Color.from_rgb(0xe76624, 1.0)
         kernel: ui.Color.from_rgb(0x00a888, 1.0), swap: ui.Color.from_rgb(0x9887ef, 1.0)
         cache: ui.Color.from_rgb(0x52525b, 1.0), other: ui.Color.from_rgb(0x71717a, 1.0), track: ui.Color.from_rgb(0x222226, 1.0)
+        cpu: ui.Color.from_rgb(0xa1a1aa, 1.0), peak: ui.Color.from_rgb(0x3f3f46, 1.0)
     }
 }
 
@@ -206,7 +407,25 @@ pub fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
         page(s, st, mut v)
         ui.kit.popover(mut v, "settings", s.configuring, kit(s.dark()), ui.kit.PopoverConfig { side: .Top, align: .End, width: 340.0, max_height: 480.0, pad: 16.0 }, .Settings) { mut v => settings(s, st, mut v) }
+        if s.ending is .Some(e) { confirm(e, s, st, mut v) }
+        if !s.configuring && s.ending.is_none() { keys(s, mut v) }
     }
+}
+
+/// The window's shortcuts. They come before a focused field, so those a field needs are left out while
+/// the filter has focus.
+priv fn keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Down, none, .Move { by: 1 })
+    v.key(.Up, none, .Move { by: -1 })
+    v.key(.PageDown, none, .Move { by: 15 })
+    v.key(.PageUp, none, .Move { by: -15 })
+    v.key(.Enter, none, .Open)
+    if s.typing { v.key(.Escape, none, .LeaveFilter { clear: true }); return () }
+    v.key(.Right, none, .Into)
+    v.key(.Left, none, .Out)
+    v.key(.Char { ch: 47 }, none, .FocusFilter)
+    if s.selected.is_some() { v.key(.Escape, none, .Close) }
 }
 
 priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
@@ -220,6 +439,9 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
             let over = table(s, snap, st, mut v)
             s.over_rows.set(over is .Some(_))
             if over is .Some(i) { hint = describe(s.rows[i], snap) }
+            if s.selected is .Some(d) {
+                detail(d, s, snap.uptime, snap.system.total, st, mut v)
+            }
             v.text_box("hint", if hint.is_empty() { "${snap.processes.len()} processes" } else { move hint }, .Fill, .Fixed(18.0), st.muted)
         } else {
             v.text("wait", "Reading processes…", st.muted)
@@ -379,22 +601,27 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) {
 priv fn table(s: State, snap: memscope.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<u64> {
     let t = st.ink.t
     let line = v.style(ui.Style { hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let chosen = v.style(ui.Style { bg: .Some(st.ink.track), hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     let clip = v.style(ui.Style { clip_children: true })
     let track = v.style(ui.Style { bg: .Some(st.ink.track), radius: 3.0, clip_children: true })
     let faint = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let over: Option<u64> = .None
+    let marked = s.marked()
     v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
         for i in 0..s.rows.len() {
             let row = s.rows[i]
             let id = row.key.pid.to_u64() * 2 + (if row.is_self { 1 } else { 0 })
-            if v.is_hovered(v.scope_id().index(id)) { over = .Some(i) }
+            if v.hover_within(v.scope_id().index(id)) { over = .Some(i) }
             let u = row.usage
             let num = if row.dimmed { st.num_faint } else { st.num }
-            v.row_ix(id, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: GAP, style: line }) { mut v =>
-                v.on_click(if row.branch is .Leaf { .Nothing } else { .Toggle { key: row.key } })
+            v.row_ix(id, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: GAP, style: if marked == .Some(i) { chosen } else { line } }) { mut v =>
+                v.on_click(.Select { key: row.key, total: s.counts_all(row) })
                 v.row("name", ui.Box { align: .Center, gap: 8.0, style: clip }) { mut v =>
                     v.spacer("indent", .Fixed(INDENT * row.depth.to_f32()), .Hug)
-                    v.text_box("branch", match row.branch { .Leaf => "", .Closed => "▸", .Open => "▾" }, .Fixed(12.0), .Hug, st.muted)
+                    v.row("branch", ui.Box { w: .Fixed(18.0), h: .Fixed(ROW_H), align: .Center }) { mut v =>
+                        if !(row.branch is .Leaf) { v.on_click(.Toggle { key: row.key }) }
+                        v.text("mark", match row.branch { .Leaf => "", .Closed => "▸", .Open => "▾" }, st.muted)
+                    }
                     let quiet = row.dimmed || row.is_self
                     if row.is_self { v.text("text", "self", faint) } else { v.text("text", snap.processes[row.process].name, if quiet { faint } else { st.plain }) }
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
