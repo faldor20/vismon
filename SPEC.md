@@ -411,7 +411,7 @@ That is about 43 KB per series, or 13 MB for 300 series. A process also records 
 
 - **It is retained-mode and sleeps when idle.** Suits a table where a few numbers change every 2 s.
 - **It only renders on the GPU.** On Linux `ui` draws through wgpu (Vulkan) and has no software path, so the tool adds GPU memory to what it measures. See the budget below.
-- **Both are pre-alpha.** Blood is 0.0.20. `flake.nix` works around [blood#229](https://github.com/anomalyco/blood/issues/229) and builds wgpu-native with its low-memory allocator setting.
+- **Both are pre-alpha.** Blood is 0.0.21. `flake.nix` works around [blood#229](https://github.com/anomalyco/blood/issues/229) and builds wgpu-native with its low-memory allocator setting.
 
 ### Structure
 

@@ -214,7 +214,7 @@ priv fn History.fill(h: History, mut s: Series, since: u64, change: |mut Packed|
     let n = h.ticks.next
     while n > s.ticks.oldest() && (h.ticks.at(n - 1) ?? 0) > since {
         n -= 1
-        if s.ticks.at(n) is .Some(x) { change(mut x.rates); s.ticks.set(n, x) }
+        if s.ticks.at(n) is .Some(found) { let x = found; change(mut x.rates); s.ticks.set(n, x) }
     }
 }
 
