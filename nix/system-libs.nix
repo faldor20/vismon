@@ -78,9 +78,9 @@ let
         outputs = [ "out" "dev" ];
         doCheck = false;
       }))
+      ((static pkgs.dbus { enableSystemd = false; x11Support = false; }).overrideAttrs { doCheck = false; })
       baseline.wayland
       baseline.xorg.libxcb
-      pkgs.dbus
     ];
 
   clang = pkgs.llvmPackages.clang; # `ui` needs 19+ for C23 #embed
@@ -94,12 +94,12 @@ in
 {
   dynamic = {
     libs = dynamicLibs;
-    flags = "--as-needed -lwgpu_native -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lharfbuzz -lfontconfig -lfreetype";
+    flags = ""; # Blood names the ones `ui` uses.
     inherit clang;
   };
   portable = {
     libs = portableLibs;
-    flags = "--as-needed -Bstatic -lwgpu_native -lxkbcommon -lharfbuzz -lfontconfig -lfreetype -lpng16 -lz -lexpat -lgcc_eh -Bdynamic -lwayland-client -lxcb -lxcb-randr";
+    flags = "--as-needed -Bstatic -lwgpu_native -lxkbcommon -ldbus-1 -lharfbuzz -lfontconfig -lfreetype -lpng16 -lz -lexpat -lgcc_eh -Bdynamic -lwayland-client -lxcb -lxcb-randr";
     clang = oldGlibcClang;
   };
 }

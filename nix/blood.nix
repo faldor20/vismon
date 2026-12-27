@@ -5,10 +5,10 @@ rec {
   # Blood has no Nix package, so this is the release its installer downloads.
   toolchain = pkgs.stdenv.mkDerivation rec {
     pname = "blood";
-    version = "0.0.21";
+    version = "0.0.25";
     src = pkgs.fetchurl {
       url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
-      hash = "sha256-0E2lBSYUqDXYiouPjmpJ0aA1G9uNILBCj3HTlyR6tTw=";
+      hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
     };
     sourceRoot = ".";
     # The compiler refuses its own standard library if the binary has been changed in any
@@ -32,11 +32,6 @@ rec {
   # /usr/include, or the C compiler's own prefix. Nix scatters headers across the
   # store, so gather them into one prefix, as real files since symlinks are resolved
   # before the check.
-  #
-  # The `compat` flag works around https://github.com/anomalyco/blood/issues/229: `ui`
-  # names its libraries with inline assembly, which Blood disables for fetched packages.
-  # Undefining __ELF__ picks the header's assembly-free branch, and the linker flags in
-  # system-libs.nix name them instead. Drop both once that is fixed.
   cc = { clang }:
     let
       headers = map pkgs.lib.getDev (libs ++ [ pkgs.stdenv.cc.libc ]);
@@ -51,10 +46,7 @@ rec {
 
       cat > $out/bin/clang <<EOS
       #!${pkgs.runtimeShell}
-      compat=()
-      case "\$*" in *_linux.c*) compat=(-U__ELF__) ;; esac
-
-      exec ${clang}/bin/clang "\''${compat[@]}" -nostdinc \
+      exec ${clang}/bin/clang -nostdinc \
         -isystem $out/lib/clang/include \
         -isystem $out/include \
         -isystem $out/include/freetype2 \
@@ -76,9 +68,9 @@ rec {
     buildPhase = "HOME=$TMPDIR blood pkg fetch";
     # The user's cache holds the packages and a record of where each came from, which a build
     # insists on. The git clone in it isn't reproducible or needed.
-    installPhase = "rm -rf $TMPDIR/.cache/blood/pkgs/git; cp -r $TMPDIR/.cache/blood/pkgs $out";
+    installPhase = "rm -rf $TMPDIR/.cache/blood/v1/pkgs/git; cp -r $TMPDIR/.cache/blood/v1/pkgs $out";
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-eFCpZXx28v/gvUwncS7CU7/T6P+Vpt13FcB6hTyR5pc=";
+    outputHash = "sha256-cVkrahmwlLSWl2735GQ+gNaJVht+qF9fZ6vfEPBliiU=";
   };
 }

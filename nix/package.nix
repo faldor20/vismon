@@ -12,9 +12,9 @@ pkgs.stdenv.mkDerivation {
   BLOOD_CC = "${blood.cc { inherit (system) clang; }}/bin/clang";
   buildPhase = ''
     export HOME=$TMPDIR NIX_LDFLAGS="$NIX_LDFLAGS ${system.flags}"
-    mkdir -p $HOME/.cache/blood
-    cp -r ${blood.packages} $HOME/.cache/blood/pkgs
-    chmod -R u+w $HOME/.cache/blood/pkgs
+    mkdir -p $HOME/.cache/blood/v1
+    cp -r ${blood.packages} $HOME/.cache/blood/v1/pkgs
+    chmod -R u+w $HOME/.cache/blood/v1/pkgs
     blood build -o vismon
   '';
   checkPhase = "blood check && blood test";
