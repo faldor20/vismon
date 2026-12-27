@@ -8,7 +8,7 @@ priv fn snap(fakes: Vec<Fake>, compositor: Option<u32>) -> vismon.collector.Snap
         processes.push(vismon.collector.Process {
             key: vismon.collector.Key { pid: f.pid, start: if f.start == 0 { f.pid.to_u64() } else { f.start } }
             ppid: f.ppid, name: f.name.clone(), command: f.command.clone(), unit: "", exe: f.exe.clone(), app: f.app, own: true, threads: 1
-            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none(), disk: f.disk, network: f.network
+            cpu: f.cpu, ram: f.ram, swap: f.swap, zswap: f.zswap, gpu: f.gpu, gpu_purgeable: 0, vram: 0, partial: f.gpu.is_none(), ram_doubt: if f.gpu.is_none() { f.ram } else { 0 }, disk: f.disk, network: f.network
         })
     }
     vismon.collector.Snapshot {
@@ -99,14 +99,14 @@ test "the filter keeps dimmed ancestors, and matches names, commands and exact P
     assert see(s, Choice { filter: "nothing" }) == ""
 }
 
-test "sums skip what's unknown and carry the partial mark" {
-    let s = snap([Fake { pid: 10, gpu: .None, cpu: .None }, Fake { pid: 11, ppid: 10, gpu: .Some(7), cpu: .Some(2.5), swap: 3, zswap: 1 }, Fake { pid: 20, gpu: .None, ram: 1 }], .None)
+test "sums skip what's unknown and add up how far off they can be" {
+    let s = snap([Fake { pid: 10, gpu: .None, cpu: .None, swap: 5 }, Fake { pid: 11, ppid: 10, gpu: .Some(7), cpu: .Some(2.5), swap: 3, zswap: 1 }, Fake { pid: 20, gpu: .None, ram: 1 }], .None)
     let order = Order {}
     let r = arrange(s, Choice {}, mut order, false)
     assert r[0].usage.gpu == .Some(7)
     assert r[0].usage.cpu == .Some(2.5)
-    assert r[0].usage.swap == 3 && r[0].usage.zswap == 1 && r[0].usage.in_ram() == 208
-    assert r[0].usage.partial
+    assert r[0].usage.swap == 8 && r[0].usage.zswap == 1 && r[0].usage.in_ram() == 208
+    assert r[0].usage.ram_doubt == 100 && r[0].usage.swap_doubt == 5
     assert r[1].usage.gpu.is_none()
 }
 
@@ -199,8 +199,9 @@ test "sizes and percentages read well at the unit boundaries" {
     assert vismon.format.size(1000 * 1024 - 100) == "1.0 G"
     assert vismon.format.size(1024 * 1024 - 100) == "1.0 G"
     assert vismon.format.size(7_025_459) == "6.7 G"
-    assert vismon.format.estimate(120 * 1024, true) == "~120 M"
-    assert vismon.format.estimate(500, true) == "<1 M"
+    assert vismon.format.estimate(100 * 1024, 2 * 1024) == "100 M"
+    assert vismon.format.estimate(100 * 1024, 2 * 1024 + 1) == "~100 M"
+    assert vismon.format.estimate(500, 500) == "<1 M"
     assert vismon.format.percent(0.0) == "0%"
     assert vismon.format.percent(0.42) == "0.4%"
     assert vismon.format.percent(104.6) == "105%"

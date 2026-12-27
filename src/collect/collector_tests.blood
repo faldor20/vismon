@@ -296,6 +296,22 @@ test "PSS reads start with the selected process and keep to the budget on averag
     }
 }
 
+test "PSS reads take never-read processes before visible ones that changed, until all are read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clients, Connections } {
+        machine()?
+        for pid in 10..13u32 { spawn(Fake { pid })? }
+        provide { SlowPss } {
+            let c = Collector.open(.None)
+            let first = c.tick(Focus {}, std.time.millis(3))
+            assert measured(first) == 1 && !c.caught_up
+            let read: Vec<Key> = []
+            for p in first.processes { if !p.partial { read.push(p.key); spawn(Fake { pid: p.key.pid, rss: 9000 })? } }
+            assert measured(c.tick(Focus { visible: read.clone() }, std.time.millis(3))) == 2 && !c.caught_up
+            assert measured(c.tick(Focus { visible: move read }, std.time.millis(3))) == 3 && c.caught_up
+        }
+    }
+}
+
 test "PSS is reread after 45 s if RSS has moved, and after 5 minutes if not" {
     provide { std.sys.MemFs, std.sys.Clock.Test, Clients, Connections } {
         machine()?
@@ -381,14 +397,14 @@ test "GPU growth shows at once when large and by the next rescan when small" {
 test "in a sandbox RAM falls back to private memory and GPU is unknown" {
     provide { std.sys.MemFs, std.sys.Clock.Test, Clients, Connections } {
         machine()?
-        spawn(Fake { pid: 10 })?
+        spawn(Fake { pid: 10, rss: 8000 })?
         open_gpu(10, 3, 1, 1000, 0)?
         provide { Sandbox } {
             let c = Collector.open(.None)
             let s = tick(mut c)
             assert s.sandboxed
             let p = find(s, 10)
-            assert p.partial && p.ram == 2500 && p.swap == 70 && p.gpu.is_none()
+            assert p.partial && p.ram == 2500 && p.ram_doubt == 6000 && p.swap == 70 && p.gpu.is_none()
         }
     }
 }

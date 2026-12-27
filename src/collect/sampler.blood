@@ -19,8 +19,10 @@ pub shareable extern service Wake {
 /// An event kind `ui` doesn't know, so it wakes the window and does nothing else.
 const SAMPLE_READY: u64 = 0x4D53
 
-/// PSS time per tick. The first gets more, so the first table is mostly real numbers.
+/// PSS time per tick. The first gets more, so the first table is mostly real numbers, and so do those
+/// after it until every process has been read once.
 const FIRST_BUDGET: std.time.Duration = std.time.millis(60)
+const CATCH_UP_BUDGET: std.time.Duration = std.time.millis(40)
 const BUDGET: std.time.Duration = std.time.millis(5)
 /// CPU use needs two samples, so the second comes early.
 const SECOND_AFTER: std.time.Duration = std.time.millis(500)
@@ -32,7 +34,7 @@ pub fn run(compositor: Option<u32>, plans: std.sync.Channel<Plan>, snapshots: st
     let first = true
     loop {
         let began = std.sys.Clock.now()
-        let snap = collector.tick(plan.focus, if first { FIRST_BUDGET } else { BUDGET })
+        let snap = collector.tick(plan.focus, if first { FIRST_BUDGET } else if collector.caught_up { BUDGET } else { CATCH_UP_BUDGET })
         if snapshots.try_send(move snap).is_err() { return () }
         let _ = Wake.post_event(plan.window, SAMPLE_READY, 0, 0, 0)
         loop {

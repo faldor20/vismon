@@ -115,7 +115,7 @@ priv fn layouts(set: vismon.settings.Settings) -> Vec<vismon.settings.Layout> {
     let all: Vec<vismon.settings.Layout> = [vismon.settings.Layout { sort: set.sort, descending: set.descending, hidden: set.hidden.clone() }, set.disk.clone(), set.network.clone()]
     for i in 0..PAGES.len() {
         let known = all[i].sort is .Name
-        for c in columns(PAGES[i]) { if c.by == all[i].sort { known = true } }
+        for c in columns(PAGES[i], true) { if c.by == all[i].sort { known = true } }
         if !known { all[i].sort = headline(PAGES[i]) }
     }
     move all
@@ -298,8 +298,13 @@ pub fn State.receive(mut s: State, move snap: vismon.collector.Snapshot) {
 
 fn State.has_zswap(s: State) -> bool { if s.snap is .Some(snap) { snap.system.has_zswap } else { false } }
 
-/// Whether the table has a column. Zswap's is only there on machines that use it.
-fn State.shows(s: State, by: vismon.tree.Column) -> bool { !s.hidden.contains(by) && (!(by is .Zswap) || s.has_zswap()) }
+/// The open page's columns, hidden ones included.
+fn State.columns(s: State) -> Vec<Column> { columns(s.page, s.has_zswap()) }
+
+fn State.shows(s: State, by: vismon.tree.Column) -> bool { !s.hidden.contains(by) }
+
+/// Whether Swap and Zswap are both in the table, and so drawn as a pair.
+fn State.pairs_swap(s: State) -> bool { s.page is .Memory && s.has_zswap() && s.shows(.Swap) && s.shows(.Zswap) }
 
 priv fn State.arrange(mut s: State, hold: bool) {
     if s.snap is .Some(snap) { s.rows = s.forest.rows(snap.processes, s.choice, mut s.order, hold) }
@@ -542,7 +547,10 @@ priv fn page(s: State, st: Styles, mut v: ui.View<Msg>) {
             if !about.is_empty() { hint = move about }
             let over = table(s, snap, st, mut v)
             s.over_rows.set(over is .Some(_))
-            if over is .Some(i) { hint = describe(s.page, s.rows[i], s.choice.traffic, snap) }
+            if over is .Some(o) {
+                let row = s.rows[o.row]
+                hint = if o.swap { describe_swap(row.usage, snap.processes[row.process].name) } else { describe(s.page, row, s.choice.traffic, snap) }
+            }
             if s.selected is .Some(d) {
                 let about = detail(d, s, snap.uptime, snap.system.total, st, mut v)
                 if !about.is_empty() { hint = move about }
@@ -709,8 +717,7 @@ priv fn settings(s: State, st: Styles, mut v: ui.View<Msg>) {
     let rates = [1u64, 2, 5, 10]
     ui.kit.segments(mut v, "rates", ["1 s", "2 s", "5 s", "10 s"], place(rates, s.refresh), 306.0, theme) { i => .Refresh { seconds: rates[i] } }
     v.text("columns", "Columns on this page", st.muted)
-    for col in columns(s.page) {
-        if col.by is .Zswap && !s.has_zswap() { continue }
+    for col in s.columns() {
         check(col.title, !s.hidden.contains(col.by), .Column { by: col.by }, st, mut v)
     }
     if !s.unsaved.is_empty() { v.text("unsaved", s.unsaved, st.plain) }
@@ -725,13 +732,32 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) -> str {
     let arrow = if c.descending { "↓" } else { "↑" }
     let share = share_column(s.page)
     let pointed: Option<u64> = .None
-    let all = columns(s.page)
-    v.row("head", ui.Box { gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+    let all = s.columns()
+    let paired = s.pairs_swap()
+    let heading = v.style(ui.Style { color: .Some(t.muted), hover_color: .Some(t.text), pad: ui.Insets.zero(), font: ui.Font.aligned(SMALL, ui.FACE_MEDIUM, .Center) })
+    let rule = v.style(ui.Style { bg: .Some(st.ink.peak) })
+    v.row("head", ui.Box { gap: GAP, align: .End, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
         v.button_box("name", if c.sort is .Name { "Name $arrow" } else { "Name" }, .Fill, .Fixed(20.0), left, .Sort { by: .Name })
         for i in 0..all.len() {
             let col = all[i]
-            if !s.shows(col.by) { continue }
+            if !s.shows(col.by) || (paired && col.by is .Zswap) { continue }
             if v.hover_within(v.scope_id().index(i)) { pointed = .Some(i) }
+            if paired && col.by is .Swap {
+                v.col_ix(i, ui.Box { w: .Fixed(PAIR_W) }) { mut v =>
+                    v.row("over", ui.Box { h: .Fixed(20.0) }) { mut v =>
+                        v.spacer("indent", .Fixed(PAIR_INDENT), .Hug)
+                        v.col("group", ui.Box { w: .Fixed(PAIR_W - PAIR_PAD - PAIR_INDENT) }) { mut v =>
+                            v.button_box("heading", "Swap", .Fill, .Fixed(19.0), heading, .Sort { by: .Swap })
+                            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+                        }
+                    }
+                    v.row("under", ui.Box { gap: GAP }) { mut v =>
+                        v.button_box("full", if c.sort is .Swap { "$arrow Full size" } else { "Full size" }, .Fixed(COLUMN_W), .Fixed(20.0), right, .Sort { by: .Swap })
+                        v.button_box("zswap", if c.sort is .Zswap { "$arrow Zswap" } else { "Zswap" }, .Fixed(COLUMN_W), .Fixed(20.0), right, .Sort { by: .Zswap })
+                    }
+                }
+                continue
+            }
             v.col_ix(i, ui.Box { w: .Fixed(col.w) }) { mut v =>
                 v.button_box("sort", if c.sort == col.by { "$arrow ${col.title}" } else { col.title.clone() }, .Fill, .Fixed(20.0), right, .Sort { by: col.by })
             }
@@ -741,23 +767,34 @@ priv fn header(s: State, st: Styles, mut v: ui.View<Msg>) -> str {
     if pointed is .Some(i) { if s.page is .Network { "${all[i].about} ${note(all[i].by, c.traffic)}" } else { all[i].about.clone() } } else { "" }
 }
 
-/// Draws the rows, and returns which one the pointer is over.
-priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<u64> {
+/// Swap and Zswap as a pair. The padding keeps the figures off the edge of the background they share.
+const PAIR_PAD: f32 = 6.0
+const PAIR_W: f32 = COLUMN_W * 2.0 + GAP + PAIR_PAD
+/// Where the pair's heading starts, so that it's centred over the text and not the empty space before it.
+const PAIR_INDENT: f32 = 16.0
+
+/// The row the pointer is over, and whether it's over that row's pair of swap figures.
+@derive(Copy) priv struct Over { row: u64, swap: bool }
+
+/// Draws the rows, and returns where the pointer is.
+priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.View<Msg>) -> Option<Over> {
     let t = st.ink.t
     let line = v.style(ui.Style { hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     let chosen = v.style(ui.Style { bg: .Some(st.ink.track), hover_bg: .Some(t.surface), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     let clip = v.style(ui.Style { clip_children: true })
     let track = v.style(ui.Style { bg: .Some(st.ink.track), radius: 3.0, clip_children: true })
     let faint = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-    let over: Option<u64> = .None
+    let pair = v.style(ui.Style { hover_bg: .Some(st.ink.track), radius: 4.0 })
+    let over: Option<Over> = .None
     let marked = s.marked()
-    let all = columns(s.page)
+    let all = s.columns()
+    let paired = s.pairs_swap()
     let share_w = share_column(s.page).w
     v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
         for i in 0..s.rows.len() {
             let row = s.rows[i]
             let id = row.key.pid.to_u64() * 2 + (if row.is_self { 1 } else { 0 })
-            if v.hover_within(v.scope_id().index(id)) { over = .Some(i) }
+            if v.hover_within(v.scope_id().index(id)) { over = .Some(Over { row: i, swap: false }) }
             let u = row.usage
             let num = if row.dimmed { st.num_faint } else { st.num }
             v.row_ix(id, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: GAP, style: if marked == .Some(i) { chosen } else { line } }) { mut v =>
@@ -774,7 +811,19 @@ priv fn table(s: State, snap: vismon.collector.Snapshot, st: Styles, mut v: ui.V
                     if row.below > 0 && s.choice.rollup { v.text("count", "${row.below + 1}", faint) }
                     if row.hidden is .Some(size) { v.text("hidden", "+${row.below} hidden, ${if s.page is .Memory { vismon.format.size(size) } else { vismon.format.rate(size) }}", faint) }
                 }
-                for n in 0..all.len() { if !s.shows(all[n].by) { continue }; v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", cell(u, all[n].by, s.choice.traffic), .Fill, .Hug, num) } }
+                for n in 0..all.len() {
+                    if !s.shows(all[n].by) || (paired && all[n].by is .Zswap) { continue }
+                    let text = cell(u, all[n].by, s.choice.traffic)
+                    if paired && all[n].by is .Swap {
+                        if v.hover_within(v.scope_id().index(n)) { over = .Some(Over { row: i, swap: true }) }
+                        v.row_ix(n, ui.Box { w: .Fixed(PAIR_W), h: .Fixed(ROW_H), align: .Center, gap: GAP, style: pair }) { mut v =>
+                            // Only what takes clicks can be hovered, so it has to do what the row does.
+                            v.on_click(.Select { key: row.key, total: s.counts_all(row) })
+                            v.text_box("full", text, .Fixed(COLUMN_W), .Hug, num)
+                            v.text_box("zswap", cell(u, .Zswap, s.choice.traffic), .Fixed(COLUMN_W), .Hug, num)
+                        }
+                    } else { v.col_ix(n, ui.Box { w: .Fixed(all[n].w) }) { mut v => v.text_box("n", text, .Fill, .Hug, num) } }
+                }
                 v.row("share", ui.Box { w: .Fixed(share_w), h: .Fixed(8.0), style: track }) { mut v => share(s.page, u, s.choice.traffic, snap, share_w, st.ink, mut v) }
             }
         }

@@ -115,7 +115,7 @@ priv fn memory_graphs(steps: Vec<vismon.history.Step>, s: State, ram_total: u64,
                 v.text_box("in", "In RAM  ${if some { vismon.format.size(u.in_ram()) } else { "" }}", .Fixed(98.0), .Hug, st.plain)
                 reading("ram", "RAM", if some { vismon.format.size(u.ram) } else { "" }, i.ram, false, .Fixed(90.0), st, mut v)
                 reading("gpu", "GPU", if u.gpu is .Some(g) { vismon.format.size(g) } else { "" }, i.gpu, false, .Fixed(90.0), st, mut v)
-                if s.has_zswap() { reading("zswap", "Zswap", if some { vismon.format.estimate(u.zswap, true) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v) }
+                if s.has_zswap() { reading("zswap", "Zswap", if some { vismon.format.estimate(u.zswap, u.zswap) } else { "" }, i.swap, false, .Fixed(112.0), st, mut v) }
                 reading("swap", "Swap", if some { vismon.format.size(u.swap) } else { "" }, i.swap, true, .Fixed(100.0), st, mut v)
             }
             let bands: Vec<Band> = [Band { color: i.swap, tops: move held }, Band { color: i.gpu, tops: move gpu }, Band { color: i.ram, tops: move ram }]

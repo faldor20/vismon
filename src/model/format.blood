@@ -13,8 +13,11 @@ pub fn size(kib: u64) -> str {
     "${gib(kib)} G"
 }
 
-/// Like `size`, marked with `~` when `partial`, unless it's too small for that to matter.
-pub fn estimate(kib: u64, partial: bool) -> str { if partial && kib >= MIB { "~${size(kib)}" } else { size(kib) } }
+/// Whether a size that can be off by `doubt` is worth marking: one of a megabyte or more, by over 2%.
+pub fn doubtful(kib: u64, doubt: u64) -> bool { kib >= MIB && doubt * 50 > kib }
+
+/// Like `size`, marked with `~` when `doubtful`.
+pub fn estimate(kib: u64, doubt: u64) -> str { if doubtful(kib, doubt) { "~${size(kib)}" } else { size(kib) } }
 
 pub fn gib(kib: u64) -> str { std.text.fmt_f64_fixed(kib.to_f64() / GIB.to_f64(), 1) }
 

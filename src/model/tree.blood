@@ -37,7 +37,9 @@ pub struct Usage {
     /// The part of `swap` that is still in RAM, at its compressed size.
     pub zswap: u64 = 0
     pub swap: u64 = 0
-    pub partial: bool = false
+    /// How far off `ram` and `swap` can be, because some of the processes' exact figures aren't known.
+    pub ram_doubt: u64 = 0
+    pub swap_doubt: u64 = 0
     /// Major page faults a second.
     pub faults: Option<f64> = .None
     /// Absent when no process in the sum lets it be read.
@@ -259,7 +261,7 @@ pub fn holds_session(snap: vismon.collector.Snapshot, process: u64) -> bool {
 priv fn link(procs: Vec<vismon.collector.Process>, parents: Vec<Option<u64>>, split_apps: bool) -> Vec<Node> {
     let nodes: Vec<Node> = []
     for p in procs {
-        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, partial: p.partial, faults: p.faults, disk: p.disk, network: p.network }
+        let own = Usage { cpu: p.cpu, ram: p.ram, gpu: p.gpu, zswap: p.zswap, swap: p.swap, ram_doubt: p.ram_doubt, swap_doubt: if p.partial { p.swap } else { 0 }, faults: p.faults, disk: p.disk, network: p.network }
         nodes.push(Node { own, total: own })
     }
     for i in 0..procs.len() {
@@ -278,7 +280,8 @@ priv fn add(a: Usage, b: Usage) -> Usage {
         gpu: if a.gpu is .Some(x) { .Some(x + (b.gpu ?? 0)) } else { b.gpu }
         zswap: a.zswap + b.zswap
         swap: a.swap + b.swap
-        partial: a.partial || b.partial
+        ram_doubt: a.ram_doubt + b.ram_doubt
+        swap_doubt: a.swap_doubt + b.swap_doubt
         faults: sum(a.faults, b.faults)
         disk: if a.disk is .Some(x) && b.disk is .Some(y) { .Some(x.add(y)) } else if a.disk.is_some() { a.disk } else { b.disk }
         network: if a.network is .Some(x) && b.network is .Some(y) { .Some(x.add(y)) } else if a.network.is_some() { a.network } else { b.network }

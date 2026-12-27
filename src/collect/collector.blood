@@ -60,6 +60,8 @@ pub struct Process {
     pub network: Option<vismon.network.Use> = .None
     /// `ram` and `swap` leave out shared file pages, because PSS is denied or not read yet.
     pub partial: bool
+    /// How far off `ram` can be when `partial`: the pages that other processes may share.
+    pub ram_doubt: u64 = 0
 }
 
 /// Where the machine's RAM is, in KiB, and how busy its cores are. `apps` to `other` add up to `total`.
@@ -147,7 +149,7 @@ const TICKS_PER_SECOND: u64 = 100
 const PAGE_KIB: u64 = 4
 
 @derive(Copy)
-priv struct Pss { ram: u64, swap: u64, rss: u64 }
+priv struct Pss { ram: u64, swap: u64, rss: u64, doubt: u64 = 0 }
 
 @derive(Copy)
 priv struct Attempt { at: u64, rss: u64 }
@@ -207,6 +209,8 @@ pub struct Collector {
     priv zswap_total: u64 = 0
     /// Time PSS reads took beyond their budget, repaid by later ticks. One read can take 15 ms.
     priv pss_debt_ns: u64 = 0
+    /// Every process running at some tick has had its PSS read, or been refused it. Stays true after.
+    pub caught_up: bool = false
     priv disk: vismon.disk.Disk = vismon.disk.Disk.new()
     priv network: vismon.network.Network = vismon.network.Network.new()
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -484,8 +488,8 @@ priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 /// A change of over 2%, ignoring ones too small to see.
 priv fn differs(a: u64, b: u64) -> bool { apart(a, b) >= 1024 && apart(a, b) * 50 > b }
 
-/// Reads PSS in order of need until `budget` runs out: the selected process, then visible ones that
-/// changed, then whichever has waited longest.
+/// Reads PSS in order of need until `budget` runs out: the selected process, then ones never read, as
+/// their estimates are the worst, then visible ones that changed, then whichever has waited longest.
 priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: Focus, now: u64, budget: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } {
     let queue: Vec<(u64, u64, u64)> = []
     for i in 0..procs.len() {
@@ -497,7 +501,8 @@ priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: 
         let selected = focus.selected == .Some(key)
         let lasts = if selected { PSS_SELECTED_NS } else if moved { PSS_MOVED_NS } else { PSS_STILL_NS }
         if last.is_some() && !changed && now - at < lasts { continue }
-        let rank: u64 = if selected { 0 } else if changed && focus.visible.contains(key) { 1 } else { 2 }
+        let seen = focus.visible.contains(key)
+        let rank: u64 = if selected { 0 } else if last.is_none() { if seen { 1 } else { 2 } } else if changed && seen { 3 } else { 4 }
         queue.push((rank, at, i))
     }
     queue.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
@@ -515,6 +520,10 @@ priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: 
             .Some(Pss { ram: vismon.procfs.size(c.buf, b"Pss"), swap: vismon.procfs.size(c.buf, b"SwapPss"), rss })
         } else { .None }
     }
+    if !c.caught_up {
+        c.caught_up = true
+        for p in procs { if p.tried.is_none() { c.caught_up = false } }
+    }
     let owed = c.pss_debt_ns + (std.sys.Clock.now() - began)
     c.pss_debt_ns = if owed > limit { owed - limit } else { 0 }
 }
@@ -523,8 +532,9 @@ priv fn Collector.measure_rough(mut c: Collector, mut p: Tracked) needs { std.sy
     if p.rough is .Some(r) && r.rss == p.rss { return () }
     let pid = p.key.pid
     if !(vismon.file.load("/proc/$pid/status", mut c.buf) is .Read) { return () }
-    let ram = vismon.procfs.size(c.buf, b"RssAnon") + vismon.procfs.size(c.buf, b"RssShmem")
-    p.rough = .Some(Pss { ram, swap: vismon.procfs.size(c.buf, b"VmSwap"), rss: p.rss })
+    let anon = vismon.procfs.size(c.buf, b"RssAnon")
+    let ram = anon + vismon.procfs.size(c.buf, b"RssShmem")
+    p.rough = .Some(Pss { ram, swap: vismon.procfs.size(c.buf, b"VmSwap"), rss: p.rss, doubt: p.rss.saturating_sub(anon) })
 }
 
 /// A cgroup with processes in it. `pool` is the RAM its compressed swap takes, and `held` what that
@@ -590,7 +600,7 @@ priv fn Collector.measure_unit_cache(mut c: Collector, path: str) -> Option<u64>
 /// How many seconds ago a process started.
 pub fn Key.age(k: Key, uptime: u64) -> u64 { uptime.saturating_sub(k.start / TICKS_PER_SECOND) }
 
-priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss } }
+priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss, doubt: p.rss } }
 
 priv fn Tracked.report(p: Tracked) -> Process {
     let m = p.measured()
@@ -608,6 +618,7 @@ priv fn Tracked.report(p: Tracked) -> Process {
         gpu_purgeable: p.gpu.purgeable
         vram: p.gpu.vram
         partial: p.pss.is_none()
+        ram_doubt: m.doubt
     }
 }
 

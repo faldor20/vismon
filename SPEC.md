@@ -65,10 +65,11 @@ One window with three pages, Memory, Disk and Network. Each has a system bar on 
 │ Swap 10.1 G, 0 on disk   Compression 2.6:1   [█████  ]  └▁▂▁▃▂▅▃▂▁▂┘ │
 ├──────────────────────────────────────────────────────────────────────┤
 │ [filter…]     Group: App ▾       [x] Roll up children    ⚙          │
-│ Name              CPU  In RAM   RAM   GPU  Zswap  Swap  Share of RAM │
-│ ▾ ◆ ardia    24   12%   7.1 G 1.9 G 4.8 G ~0.4 G 0.9 G  [███▌▒    ]  │
-│     ◆ ardia (gpu)  3%   4.5 G 0.1 G 4.4 G ~0.0 G 0.1 G  [██▎      ]  │
-│ ▸ ◆ t3code   31    8%   3.1 G 2.3 G 0.3 G ~0.5 G 1.0 G  [█▌▒      ]  │
+│                                           ─── Swap ───               │
+│ Name              CPU  In RAM   RAM   GPU  Full  Zswap  Share of RAM │
+│ ▾ ◆ ardia    24   12%   7.1 G 1.9 G 4.8 G 0.9 G ~0.4 G  [███▌▒    ]  │
+│     ◆ ardia (gpu)  3%   4.5 G 0.1 G 4.4 G 0.1 G  ~40 M  [██▎      ]  │
+│ ▸ ◆ t3code   31    8%   3.1 G 2.3 G 0.3 G 1.0 G ~0.5 G  [█▌▒      ]  │
 ├──────────────────────────────────────────────────────────────────────┤
 │ ◆ ardia (gpu)  pid 1830679 [Self|Total]          [1m] [10m] [6h]     │
 │ Memory (stacked RAM, GPU, Zswap; swap line)    CPU                   │
@@ -101,7 +102,7 @@ On the reference machine these fields left 0.6 GB in Other. The table's RAM colu
 
 Used swap is not the same as disk use. The kernel gives every swapped page a slot, including pages that zswap holds in RAM, pages since read back, and all-zero pages that are stored nowhere. On the reference machine 10 GB of swap was in use and nothing had ever been written to disk: 7.7 GB was compressed into 2.9 GB of RAM. The swap line therefore also shows how much can be on disk: used swap less `Zswapped` and `SwapCached`, and never more than `pswpout` in `/proc/vmstat`. Swap on zram devices, listed in `/proc/swaps`, isn't counted as on disk either.
 
-Everything about zswap is hidden on machines that don't use it: the segment, the column and its setting, the pane's reading and the explanations. A machine uses zswap if `/sys/module/zswap/parameters/enabled` is `Y` or its pool isn't empty yet.
+Everything about zswap is hidden on machines that don't use it: the segment, the column with its setting and the heading it shares with Swap, the pane's reading and the explanations. A machine uses zswap if `/sys/module/zswap/parameters/enabled` is `Y` or its pool isn't empty yet.
 
 Known limit: zram isn't accounted for beyond that. The RAM it takes is in Other, and it has no compression ratio.
 
@@ -156,11 +157,12 @@ A control on the Network page, next to Group: **External**, **Local** or **All**
 ### Process table
 
 - **Share of RAM** draws RAM, GPU and Zswap as adjacent solid segments, with full width equal to `MemTotal`. A striped segment follows for Swap less Zswap: the further RAM the process would need if all its swap came back. The status line gives the row's PID, percentage of RAM and command, and what started an app.
+- **Swap** and **Zswap** describe the same memory: what was swapped out at its full size, and the RAM its compressed copy still takes. They are two normal columns, titled Full size and Zswap, under one Swap heading. Pointing at either title, the heading or a row's figures says in the status line that they are the same memory and only Zswap counts towards In RAM. A row's two figures also share a background. Each sorts and hides on its own. With one hidden, the other is a plain column under its own name.
 - The columns per page are below. The bold one is the default sort, descending. The last draws two adjacent segments, with full width equal to the machine's own traffic over the same time (for Network, see Traffic shown), cut off there if the row has more.
 
 | Page | Columns |
 |---|---|
-| Memory | Name, CPU, **In RAM**, RAM, GPU, Zswap, Swap, Share of RAM |
+| Memory | Name, CPU, **In RAM**, RAM, GPU, Swap (Full size, Zswap), Share of RAM |
 | Disk | Name, **Disk**, Read, Write, Total read, Total written, Faults, Share of disk |
 | Network | Name, **Network**, Down, Up, Total down, Total up, Connections, Latency, Resent, Share of network |
 
@@ -170,7 +172,7 @@ A control on the Network page, next to Group: **External**, **Local** or **All**
 - The filter matches name, command line and PID. It keeps ancestors of matches visible, dimmed.
 - Names use the executable, with a role where one is known, such as `--type=gpu-process` → "gpu". Nix wrapper names (`.foo-wrapped`) and `/nix/store/HASH-` prefixes are stripped.
 - Programs with a desktop entry show its icon, and so does the detail pane (see Icons). The others leave its place empty, so names stay aligned.
-- Values from an incomplete source carry a `~` (see Permissions).
+- Values from an incomplete source carry a `~` (see Permissions). On the Memory page only if they can be off by more than 2%, so that one small unread process doesn't mark a whole app. RAM can be off by the unread processes' RSS less `RssAnon`, the pages others may share, and Swap by all of their swap. Zswap is always an estimate.
 - Keyboard: up and down move between rows, and an open detail pane follows. Right expands a row or enters it, left collapses it or goes to its parent. `/` filters, `Enter` opens detail, `Esc` clears the filter while typing in it and otherwise closes detail.
 
 ### Grouping
@@ -371,8 +373,8 @@ Processes that come and go, and their parents, are followed on every tick, becau
 
 `smaps_rollup` makes the kernel walk the page tables, so a faster language will not help much. One large process took 15 ms, and the walk can briefly contend with that process's own memory operations. Rules:
 
-- Spend 5 ms per tick on average. A read always finishes once started, and later ticks repay any overspend.
-- Priority: the selected process, then visible rows whose RSS changed by more than 2%, then the longest-unsampled.
+- Spend 5 ms per tick on average. A read always finishes once started, and later ticks repay any overspend. After launch, spend 60 ms on the first tick and 40 ms on the next ones, until every process has been read once.
+- Priority: the selected process, then processes never read (visible ones first), then visible rows whose RSS changed by more than 2%, then the longest-unsampled. Never-read ones come before changed ones because a busy app's changes can use up every tick, and an estimate without any PSS is the furthest off.
 - Between reads, estimate RAM as last PSS plus the RSS change since. The next read replaces the estimate.
 - Refresh the selected process every 10 s, a process whose RSS has moved every 45 s, and one whose RSS is identical every 5 minutes. The queue can add to that.
 
@@ -386,7 +388,7 @@ Key processes by `(pid, starttime)`. PIDs are reused.
 
 ### Permissions
 
-Run as the normal user. Other users' processes deny `smaps_rollup` and `fdinfo`; for those, and for a user's own processes that refuse, use `RssAnon + RssShmem` and `VmSwap` from `/proc/PID/status`, leave GPU blank, and mark values with `~`.
+Run as the normal user. Other users' processes deny `smaps_rollup` and `fdinfo`; for those, and for a user's own processes that refuse, use `RssAnon + RssShmem` and `VmSwap` from `/proc/PID/status`, leave GPU blank, and mark values with `~` if they can be off by more than 2%.
 
 Reading everything needs `CAP_SYS_PTRACE`. If this is added later, put it in a separate collector with no UI and no input beyond a fixed request, installed through NixOS `security.wrappers`. Never grant it to the GUI.
 
@@ -483,7 +485,7 @@ At milestone 4, with everything combined and on about 265 processes, over 2 minu
 
 With icons and the machine's CPU graph, on about 340 processes: 1.17% focused over 2 minutes, 0.38% hidden over 3 minutes. PSS was 47 MB after 7 minutes, and GPU 74–94 MiB.
 
-At 5 ms of PSS time per tick, every readable process has a true PSS after about 70 s.
+Every readable process has a true PSS within 20 s of launch, on about 260 processes with the machine busy. Getting there takes about 0.2 s more CPU time than 5 ms per tick did, which left some without one after 4 minutes.
 
 At milestone 8, on about 360 processes, the version from before pages and one instance per page ran side by side for 5 minutes, while the kernel was reclaiming about 9,000 pages/s:
 

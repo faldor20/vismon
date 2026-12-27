@@ -10,7 +10,7 @@ We aim to provide a much clearer view of the memory your applications are using,
 
 Separate pages show what each app reads and writes on your drives, and what it downloads and uploads, down to its single connections.
 
-[SPEC.md](SPEC.md) explains what is measured and how.
+[SPEC.md](SPEC.md) explains what is measured and how. If another monitor shows a different number for the same app, see [why they differ](docs/differences-from-other-apps.md).
 
 ![The vismon window: a bar of what fills RAM, a table of apps, and graphs for the selected one](docs/screenshot.png)
 

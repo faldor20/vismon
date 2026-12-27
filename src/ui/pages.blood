@@ -4,16 +4,23 @@ namespace vismon.window
 
 const PAGES: [vismon.collector.Page; 3] = [.Memory, .Disk, .Network]
 
-/// A column of the table. `about` explains it in the status line.
-struct Column { by: vismon.tree.Column, title: str, w: f32 = 72.0, about: str = "" }
+const COLUMN_W: f32 = 72.0
 
-/// The columns a page can show, in order, without the name and the share.
-fn columns(page: vismon.collector.Page) -> Vec<Column> {
+/// A column of the table. `about` explains it in the status line.
+struct Column { by: vismon.tree.Column, title: str, w: f32 = COLUMN_W, about: str = "" }
+
+/// The columns a page can show, in order, without the name and the share. `zswap` is whether the machine
+/// uses it.
+fn columns(page: vismon.collector.Page, zswap: bool) -> Vec<Column> {
     match page {
-        .Memory => [
-            Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
-            Column { by: .Gpu, title: "GPU" }, Column { by: .Zswap, title: "Zswap" }, Column { by: .Swap, title: "Swap" }
-        ]
+        .Memory => {
+            let all: Vec<Column> = [
+                Column { by: .Cpu, title: "CPU" }, Column { by: .InRam, title: "In RAM" }, Column { by: .Ram, title: "RAM" }
+                Column { by: .Gpu, title: "GPU" }, Column { by: .Swap, title: "Swap", about: if zswap { SWAP_PAIR } else { "What was swapped out." } }
+            ]
+            if zswap { all.push(Column { by: .Zswap, title: "Zswap", about: SWAP_PAIR }) }
+            move all
+        }
         .Disk => [
             Column { by: .Disk, title: "Disk", about: "Read + Write, over the last 10 seconds." }
             Column { by: .Read, title: "Read", about: "What the program caused to be read from drives, over the last 10 seconds. Files already in RAM aren't read again." }
@@ -33,6 +40,17 @@ fn columns(page: vismon.collector.Page) -> Vec<Column> {
             Column { by: .Resent, title: "Resent", w: 54.0, about: "How much of what was sent in the last minute had to be sent again. Blank when nothing was." }
         ]
     }
+}
+
+const SWAP_PAIR: str = "The same memory measured two ways, so don't add them up. Swap is its full size. Zswap is the RAM its compressed copy still takes, and is what In RAM counts."
+
+/// What the status line says about a row's Swap and Zswap cells.
+fn describe_swap(u: vismon.tree.Usage, name: str) -> str {
+    if u.swap == 0 { return "Nothing of $name is swapped out." }
+    let out = vismon.format.estimate(u.swap, u.swap_doubt)
+    if u.zswap == 0 { return "$out of $name is swapped out, and takes no RAM." }
+    let left = vismon.format.estimate(u.zswap, u.zswap)
+    "$out of $name is swapped out. Compressed, it still takes $left of RAM, which is what In RAM counts. It's the same memory, so don't add them up."
 }
 
 /// The column a page is sorted by until the user picks another.
@@ -65,11 +83,11 @@ fn cell(u: vismon.tree.Usage, by: vismon.tree.Column, shown: vismon.network.Traf
     match by {
         .Name => ""
         .Cpu => if u.cpu is .Some(x) { vismon.format.percent(x) } else { "" }
-        .InRam => vismon.format.estimate(u.in_ram(), u.partial)
-        .Ram => vismon.format.estimate(u.ram, u.partial)
+        .InRam => vismon.format.estimate(u.in_ram(), u.ram_doubt)
+        .Ram => vismon.format.estimate(u.ram, u.ram_doubt)
         .Gpu => if u.gpu is .Some(x) { vismon.format.size(x) } else { "" }
-        .Zswap => vismon.format.estimate(u.zswap, true)
-        .Swap => vismon.format.estimate(u.swap, u.partial)
+        .Swap => vismon.format.estimate(u.swap, u.swap_doubt)
+        .Zswap => vismon.format.estimate(u.zswap, u.zswap)
         .Disk => if u.disk is .Some(d) { traffic(d.rate(), d.partial) } else { "" }
         .Read => if u.disk is .Some(d) { traffic(d.read, d.partial) } else { "" }
         .Write => if u.disk is .Some(d) { traffic(d.write, d.partial) } else { "" }
@@ -141,7 +159,7 @@ fn describe(page: vismon.collector.Page, row: vismon.tree.Row, shown: vismon.net
         })
     }
     let note = match page {
-        .Memory => if u.partial { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
+        .Memory => if vismon.format.doubtful(u.ram, u.ram_doubt) || vismon.format.doubtful(u.swap, u.swap_doubt) { "   ~ part of this can't be read, or hasn't been yet" } else { "" }
         .Disk => if u.disk is .Some(d) && d.partial { "   ~ part of this is a whole unit's, as its processes can't be read" } else if u.disk.is_none() { "   can't be read" } else { "" }
         .Network => if u.network is .Some(n) && n.of(shown).is_none() { "   a container's traffic all counts as external" } else if u.network is .Some(n) && n.partial { "   ~ part of this is a whole unit's or container's, as its own connections can't be read" } else if u.network.is_none() { "   its connections can't be read" } else { "" }
     }

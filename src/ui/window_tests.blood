@@ -96,17 +96,25 @@ test "each program's icon is asked for once" {
     assert s.unsought(mut sought).is_empty()
 }
 
-test "Zswap has no column, and can't be sorted by, where it isn't used" {
+priv fn State.has_column(s: State, by: vismon.tree.Column) -> bool {
+    for c in s.columns() { if c.by == by { return true } }
+    false
+}
+
+test "Swap and Zswap are a pair, and Zswap isn't mentioned where it isn't used" {
     let s = desktop()
-    assert !s.shows(.Zswap) && s.shows(.Swap)
+    assert s.has_column(.Swap) && !s.has_column(.Zswap) && !s.pairs_swap()
     s.choice.sort = .Zswap
     let snap = s.snap.take() ?? return ()
     snap.system.has_zswap = true
     s.receive(snap.clone())
-    assert s.shows(.Zswap) && s.choice.sort is .Zswap
+    assert s.has_column(.Zswap) && s.pairs_swap() && s.choice.sort is .Zswap
+    s.press([.Column { by: .Swap }])
+    assert s.shows(.Zswap) && !s.pairs_swap()
+    s.press([.Column { by: .Swap }])
     snap.system.has_zswap = false
     s.receive(move snap)
-    assert !s.shows(.Zswap) && s.choice.sort is .InRam
+    assert !s.has_column(.Zswap) && !s.pairs_swap() && s.choice.sort is .InRam
 }
 
 test "each page keeps its own sort and columns, and the rest is shared" {
@@ -131,14 +139,14 @@ test "a page isn't sorted by a column it doesn't have" {
 
 test "blank is unknown, 0 is none, and ~ marks a whole unit's figures" {
     let unknown = vismon.tree.Usage {}
-    for page in PAGES { for c in columns(page) { if !(page is .Memory) { assert cell(unknown, c.by, .All) == "" } } }
+    for page in PAGES { for c in columns(page, true) { if !(page is .Memory) { assert cell(unknown, c.by, .All) == "" } } }
     let idle = vismon.network.Carried { down: .Some(0), up: .Some(0), connections: .Some(0) }
     let own = vismon.tree.Usage { network: .Some(vismon.network.Use { external: idle, local: .Some(vismon.network.Carried { down: .Some(4096), up: .Some(0) }) }) }
-    assert [cell(own, c.by, .External) for c in columns(.Network)] == ["0", "0", "0", "0", "0", "0", "", ""]
+    assert [cell(own, c.by, .External) for c in columns(.Network, true)] == ["0", "0", "0", "0", "0", "0", "", ""]
     assert cell(own, .Down, .Local) == "4 K/s" && cell(own, .Network, .All) == "4 K/s"
     let container = vismon.tree.Usage { network: .Some(vismon.network.Use { external: vismon.network.Carried { down: .Some(2048), up: .Some(0), total_down: 5000 }, partial: true }) }
-    assert [cell(container, c.by, .External) for c in columns(.Network)] == ["~2 K/s", "~2 K/s", "0", "~4 K", "0", "", "", ""]
-    assert [cell(container, c.by, .Local) for c in columns(.Network)] == ["", "", "", "", "", "", "", ""]
+    assert [cell(container, c.by, .External) for c in columns(.Network, true)] == ["~2 K/s", "~2 K/s", "0", "~4 K", "0", "", "", ""]
+    assert [cell(container, c.by, .Local) for c in columns(.Network, true)] == ["", "", "", "", "", "", "", ""]
 }
 
 /// Gives the processes of `desktop` a network each, and these connections.
