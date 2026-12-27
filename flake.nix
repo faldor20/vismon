@@ -48,6 +48,9 @@
             buildInputs = systemLibs.dynamic.libs;
 
             BLOOD_CC = "${blood.cc { inherit (systemLibs.dynamic) clang; }}/bin/clang";
+            # Blood 0.0.24 runs `clang -v` to look for configuration files, and recompiles everything on every
+            # build if that fails. Here it does, as NIX_LDFLAGS makes it link. This says there are none.
+            CLANG_NO_DEFAULT_CONFIG = "1";
 
             # The shell uses the toolchain in ~/.blood, which can update itself.
             shellHook = ''
