@@ -605,7 +605,7 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
         Segment { name: "Zswap", about: "RAM used to hold ${vismon.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
         Segment { name: "Other", about: "RAM the kernel doesn't account for in any other group.", size: m.other, color: i.other }
         Segment { name: "Cache", about: "Copies of files. Given up as soon as programs need the space.", size: m.cache, color: i.cache }
-        Segment { name: "Released", about: "Memory apps no longer need but can still take back. The kernel reuses it when it needs room. (LazyFree)", size: m.released, color: i.released }
+        Segment { name: "Released", about: "Memory an app no longer needs but that could be reused. The kernel can reclaim it when it's needed elsewhere. Called LazyFree memory.", size: m.released, color: i.released }
         Segment { name: "Free", about: "RAM nothing is using.", size: m.free, color: i.track }
     ]
     v.row("ram", ui.Box { align: .Center }) { mut v =>
@@ -633,6 +633,7 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
             if v.is_hovered(v.scope_id().index(n)) {
                 hint = g.about.clone()
                 if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${vismon.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }
+                if n == 6 && most_released(snap.processes) is .Some(p) { hint.push(" Largest: ${p.name}, ${vismon.format.size(p.released)}.") }
                 if n == 3 && m.zswap > snap.zswap_attributed { hint.push(" ${vismon.format.size(m.zswap - snap.zswap_attributed)} of it can't be traced to a process.") }
             }
             v.row_ix(n, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -656,6 +657,14 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
         }
     }
     move hint
+}
+
+priv fn most_released(procs: Vec<vismon.collector.Process>) -> Option<vismon.collector.Process> {
+    let most: Option<u64> = .None
+    for i in 0..procs.len() {
+        if procs[i].released > (if most is .Some(k) { procs[k].released } else { 0 }) { most = .Some(i) }
+    }
+    if most is .Some(i) { .Some(procs[i].clone()) } else { .None }
 }
 
 priv fn swatch(color: ui.Color, mut v: ui.View<Msg>) {
