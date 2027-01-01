@@ -468,7 +468,7 @@ const LOAD_W: f32 = 208.0
 const LOAD_H: f32 = 72.0
 
 /// RAM, GPU, kernel and swap were checked together for colour-blind separation on each background.
-priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, other: ui.Color, track: ui.Color, cpu: ui.Color, peak: ui.Color }
+priv struct Ink { t: ui.Theme, ram: ui.Color, gpu: ui.Color, kernel: ui.Color, swap: ui.Color, cache: ui.Color, released: ui.Color, other: ui.Color, track: ui.Color, cpu: ui.Color, peak: ui.Color }
 
 priv fn ink(dark: bool) -> Ink {
     if !dark {
@@ -476,7 +476,7 @@ priv fn ink(dark: bool) -> Ink {
             t: ui.Theme.light()
             ram: ui.Color.from_rgb(0x1f6fd0, 1.0), gpu: ui.Color.from_rgb(0xd9530f, 1.0)
             kernel: ui.Color.from_rgb(0x008a6e, 1.0), swap: ui.Color.from_rgb(0x7a66d9, 1.0)
-            cache: ui.Color.from_rgb(0xb4b4bb, 1.0), other: ui.Color.from_rgb(0x8b8b94, 1.0), track: ui.Color.from_rgb(0xe9e9ec, 1.0)
+            cache: ui.Color.from_rgb(0xb4b4bb, 1.0), released: ui.Color.from_rgb(0xa9c6ea, 1.0), other: ui.Color.from_rgb(0x8b8b94, 1.0), track: ui.Color.from_rgb(0xe9e9ec, 1.0)
             cpu: ui.Color.from_rgb(0x71717a, 1.0), peak: ui.Color.from_rgb(0xd4d4d8, 1.0)
         }
     }
@@ -484,7 +484,7 @@ priv fn ink(dark: bool) -> Ink {
         t: ui.Theme.dark()
         ram: ui.Color.from_rgb(0x338ced, 1.0), gpu: ui.Color.from_rgb(0xe76624, 1.0)
         kernel: ui.Color.from_rgb(0x00a888, 1.0), swap: ui.Color.from_rgb(0x9887ef, 1.0)
-        cache: ui.Color.from_rgb(0x52525b, 1.0), other: ui.Color.from_rgb(0x71717a, 1.0), track: ui.Color.from_rgb(0x222226, 1.0)
+        cache: ui.Color.from_rgb(0x52525b, 1.0), released: ui.Color.from_rgb(0x28486d, 1.0), other: ui.Color.from_rgb(0x71717a, 1.0), track: ui.Color.from_rgb(0x222226, 1.0)
         cpu: ui.Color.from_rgb(0xa1a1aa, 1.0), peak: ui.Color.from_rgb(0x3f3f46, 1.0)
     }
 }
@@ -605,6 +605,7 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
         Segment { name: "Zswap", about: "RAM used to hold ${vismon.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
         Segment { name: "Other", about: "RAM the kernel doesn't account for in any other group.", size: m.other, color: i.other }
         Segment { name: "Cache", about: "Copies of files. Given up as soon as programs need the space.", size: m.cache, color: i.cache }
+        Segment { name: "Released", about: "Memory apps no longer need but can still take back. The kernel reuses it when it needs room. (LazyFree)", size: m.released, color: i.released }
         Segment { name: "Free", about: "RAM nothing is using.", size: m.free, color: i.track }
     ]
     v.row("ram", ui.Box { align: .Center }) { mut v =>
@@ -622,10 +623,13 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
         }
     }
     let hint = ""
-    v.row("legend", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+    // Most programs release no memory, so that's left out until the bar can show it.
+    let released = width * m.released.to_f32() > 2.0 * m.total.to_f32()
+    v.row("legend", ui.Box { gap: if released { 10.0 } else { 18.0 }, align: .Center }) { mut v =>
         for n in 0..segments.len() {
             let g = segments[n]
             if n == 3 && !m.has_zswap { continue }
+            if n == 6 && !released { continue }
             if v.is_hovered(v.scope_id().index(n)) {
                 hint = g.about.clone()
                 if n == 1 && !m.gpu_estimated && m.gpu > snap.gpu_attributed { hint.push(" ${vismon.format.size(m.gpu - snap.gpu_attributed)} of it can't be traced to a process.") }

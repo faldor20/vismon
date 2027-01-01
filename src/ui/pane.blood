@@ -272,6 +272,7 @@ priv fn facts(d: Selected, page: vismon.collector.Page, uptime: u64) -> str {
     if !d.origin.is_empty() { out.push("from ${d.origin}") }
     if !d.parent.is_empty() { out.push("parent ${d.parent}") }
     out.push(if p.threads == 1 { "1 thread" } else { "${p.threads} threads" })
+    if page is .Memory && p.released >= 1024 { out.push("${vismon.format.size(p.released)} released, not yet reclaimed") }
     if page is .Memory && p.gpu_purgeable > 0 { out.push("${vismon.format.size(p.gpu_purgeable)} of GPU buffers can be dropped") }
     if page is .Memory && p.vram > 0 { out.push("${vismon.format.size(p.vram)} on the graphics card") }
     // Last, as a unit's name can be too long to fit.

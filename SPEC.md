@@ -31,7 +31,8 @@ Use these terms in the UI and the code.
 
 | Term | Meaning | Source |
 |---|---|---|
-| **RAM** | Proportional set size (PSS): private pages plus a fair share of shared ones | `Pss` in `/proc/PID/smaps_rollup` |
+| **RAM** | Proportional set size (PSS): private pages plus a fair share of shared ones, less Released | `Pss − LazyFree` in `/proc/PID/smaps_rollup` |
+| **Released** | Memory a program gave up with `MADV_FREE`, which it can take back until the kernel reclaims it | `LazyFree` in `smaps_rollup` |
 | **GPU** | GPU buffers resident in system RAM, attributed to one owner | `drm-resident-*` in `/proc/PID/fdinfo/FD` |
 | **Swap** | Proportional swapped-out memory, at uncompressed size | `SwapPss` in `smaps_rollup` |
 | **Zswap** | RAM holding the compressed part of that swap. Estimated per process | cgroup `memory.stat`, shared out by Swap |
@@ -90,15 +91,20 @@ On the Memory page, segments come from `/proc/meminfo` and must add up to `MemTo
 
 | Segment | Fields |
 |---|---|
-| Apps | `AnonPages + Shmem` |
+| Apps | `AnonPages + Shmem`, less Released |
 | GPU | `GPUActive + GPUReclaim` |
 | Kernel | `Slab + PageTables + KernelStack` |
 | Zswap | `Zswap` |
-| Cache | `Active(file) + Inactive(file)`, styled as reclaimable |
+| Cache | `Cached + Buffers − Shmem`, styled as reclaimable |
+| Released | `LazyFree`, summed over processes |
 | Free | `MemFree` |
 | Other | the remainder |
 
 On the reference machine these fields left 0.6 GB in Other. The table's RAM column will not sum to Apps, because PSS includes mapped file pages. Hovering a segment's legend entry explains it in the status line.
+
+**Released** is separate because it is neither in use nor cache: the program has thrown the contents away, but the pages aren't free until the kernel reclaims them. Every kernel figure counts them as something else. They stay in RSS, PSS and `AnonPages`, and move to `Inactive(file)`, where they remain even after the program takes them back. That is why Cache isn't read from the file lists, here or for a unit. The segment is left out of the legend while it is too small to draw.
+
+Known limits: what other users' processes have released counts as Apps, as the kernel has no total and `status` doesn't say. Releasing memory and taking it back don't change RSS, so a row can lag behind by as long as a PSS reading lasts.
 
 Used swap is not the same as disk use. The kernel gives every swapped page a slot, including pages that zswap holds in RAM, pages since read back, and all-zero pages that are stored nowhere. On the reference machine 10 GB of swap was in use and nothing had ever been written to disk: 7.7 GB was compressed into 2.9 GB of RAM. The swap line therefore also shows how much can be on disk: used swap less `Zswapped` and `SwapCached`, and never more than `pswpout` in `/proc/vmstat`. Swap on zram devices, listed in `/proc/swaps`, isn't counted as on disk either.
 
@@ -223,7 +229,7 @@ With rollup on, a parent and its children overlap by design. Any footer sum ther
 - Values are drawn as steps, each as wide as the time it covers, so slower sampling is visible.
 - A process that has never had children has no Self/Total switch.
 - Self/Total switch, independent of the table setting.
-- Facts: command line, PID, parent, what started it, unit, time since it started, thread count, GPU buffers marked purgeable. Also the unit's file cache (`active_file + inactive_file` in `memory.stat`; its `file` includes tmpfs, which can't be given up), labelled reclaimable and never added to In RAM.
+- Facts: command line, PID, parent, what started it, unit, time since it started, thread count, memory released, GPU buffers marked purgeable. Also the unit's file cache (`file − shmem` in `memory.stat`, as tmpfs can't be given up), labelled reclaimable and never added to In RAM.
 - When a process exits, its graph stays open and is marked "exited".
 
 ### Connections
@@ -375,8 +381,8 @@ Processes that come and go, and their parents, are followed on every tick, becau
 
 - Spend 5 ms per tick on average. A read always finishes once started, and later ticks repay any overspend. After launch, spend 60 ms on the first tick and 40 ms on the next ones, until every process has been read once.
 - Priority: the selected process, then processes never read (visible ones first), then visible rows whose RSS changed by more than 2%, then the longest-unsampled. Never-read ones come before changed ones because a busy app's changes can use up every tick, and an estimate without any PSS is the furthest off.
-- Between reads, estimate RAM as last PSS plus the RSS change since. The next read replaces the estimate.
-- Refresh the selected process every 10 s, a process whose RSS has moved every 45 s, and one whose RSS is identical every 5 minutes. The queue can add to that.
+- Between reads, estimate RAM as last PSS plus the RSS change since. A fall comes out of Released first, as the kernel reclaims that before other memory. The next read replaces the estimate.
+- Refresh the selected process every 10 s, a process whose RSS has moved or that has released memory every 45 s, and one whose RSS is identical every 5 minutes. The queue can add to that.
 
 Sample every 2 s while the window is focused, 5 s while it is visible but unfocused, and 10 s while it is hidden. Returning to a shorter interval samples at once if one is overdue. Graphs show the lower resolution rather than interpolating.
 

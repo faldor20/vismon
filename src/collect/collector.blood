@@ -46,6 +46,9 @@ pub struct Process {
     /// Major page faults a second, over the last 10 s.
     pub faults: Option<f64> = .None
     pub ram: u64
+    /// Memory it gave up with `MADV_FREE` that the kernel hasn't reclaimed. Not in `ram`, and 0 when
+    /// `partial`, as only PSS comes with it.
+    pub released: u64 = 0
     pub swap: u64
     /// RAM holding `swap` in compressed form. An estimate: the kernel only says how much each
     /// cgroup has.
@@ -78,6 +81,8 @@ pub struct System {
     /// Whether the machine uses zswap at all: it's turned on, or was and still holds something.
     pub has_zswap: bool = false
     pub cache: u64
+    /// The sum over processes, as the kernel has no figure for it. What unreadable ones have is in `apps`.
+    pub released: u64 = 0
     pub free: u64
     pub other: u64
     pub swap_total: u64
@@ -134,7 +139,8 @@ const RESCAN_NS: u64 = 10 * SECOND
 /// How often to look in all of them, and to reread what a process seldom changes.
 const FULL_RESCAN_NS: u64 = 300 * SECOND
 /// How long a PSS stands for the selected process, for one whose RSS has moved, and for one whose
-/// RSS hasn't: identical RSS nearly always means identical memory.
+/// RSS hasn't: identical RSS nearly always means identical memory. Releasing memory and taking it back
+/// don't change RSS, so a process that has released some counts as moved.
 const PSS_SELECTED_NS: u64 = 10 * SECOND
 const PSS_MOVED_NS: u64 = 45 * SECOND
 const PSS_STILL_NS: u64 = 300 * SECOND
@@ -148,8 +154,9 @@ const CPU_NS: u64 = 400_000_000
 const TICKS_PER_SECOND: u64 = 100
 const PAGE_KIB: u64 = 4
 
+/// `ram` includes what was `released`.
 @derive(Copy)
-priv struct Pss { ram: u64, swap: u64, rss: u64, doubt: u64 = 0 }
+priv struct Pss { ram: u64, released: u64 = 0, swap: u64, rss: u64, doubt: u64 = 0 }
 
 @derive(Copy)
 priv struct Attempt { at: u64, rss: u64 }
@@ -263,7 +270,9 @@ pub fn Collector.tick(mut c: Collector, focus: Focus, budget: std.time.Duration)
     let _ = vismon.file.load("/proc/vmstat", mut c.buf)
     let written = vismon.procfs.counter(c.buf, b"pswpout") * PAGE_KIB
     let _ = vismon.file.load("/proc/meminfo", mut c.buf)
-    let machine = system(c.buf, attributed, written)
+    let released: u64 = 0
+    for p in procs { released += p.now().1 }
+    let machine = system(c.buf, attributed, released, written)
     if vismon.file.load("/proc/swaps", mut c.buf) is .Read { machine.swap_on_disk = std.num.min(machine.swap_on_disk, vismon.procfs.disk_swap(c.buf)) }
     let _ = vismon.file.load("/sys/module/zswap/parameters/enabled", mut c.buf)
     machine.has_zswap = vismon.procfs.switched_on(c.buf) || machine.zswap > 0
@@ -496,7 +505,7 @@ priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: 
         let key = procs[i].key
         let last = procs[i].tried
         let changed = last is .Some(t) && differs(procs[i].rss, t.rss)
-        let moved = last is .Some(t) && procs[i].rss != t.rss
+        let moved = (last is .Some(t) && procs[i].rss != t.rss) || (procs[i].pss is .Some(m) && m.released > 0)
         let at = if last is .Some(t) { t.at } else { 0 }
         let selected = focus.selected == .Some(key)
         let lasts = if selected { PSS_SELECTED_NS } else if moved { PSS_MOVED_NS } else { PSS_STILL_NS }
@@ -517,7 +526,7 @@ priv fn Collector.measure_pss(mut c: Collector, mut procs: Vec<Tracked>, focus: 
         procs[i].tried = .Some(Attempt { at: now, rss })
         procs[i].denied = got is .Denied
         procs[i].pss = if got is .Read {
-            .Some(Pss { ram: vismon.procfs.size(c.buf, b"Pss"), swap: vismon.procfs.size(c.buf, b"SwapPss"), rss })
+            .Some(Pss { ram: vismon.procfs.size(c.buf, b"Pss"), released: vismon.procfs.size(c.buf, b"LazyFree"), swap: vismon.procfs.size(c.buf, b"SwapPss"), rss })
         } else { .None }
     }
     if !c.caught_up {
@@ -591,10 +600,11 @@ priv fn Tracked.unit_path(p: Tracked) -> Option<str> {
     .Some(p.cgroup[..at + 1 + p.unit.len()].clone())
 }
 
-/// Without `memory.stat`'s `file`, which includes tmpfs: only the cache can be given up.
+/// Without tmpfs, which can't be given up. `active_file` and `inactive_file` would leave it out too,
+/// but they include memory that processes have released.
 priv fn Collector.measure_unit_cache(mut c: Collector, path: str) -> Option<u64> needs { std.sys.Fs } {
     if !(vismon.file.load("/sys/fs/cgroup$path/memory.stat", mut c.buf) is .Read) { return .None }
-    .Some((vismon.procfs.counter(c.buf, b"active_file") + vismon.procfs.counter(c.buf, b"inactive_file")) / 1024)
+    .Some(vismon.procfs.counter(c.buf, b"file").saturating_sub(vismon.procfs.counter(c.buf, b"shmem")) / 1024)
 }
 
 /// How many seconds ago a process started.
@@ -602,15 +612,25 @@ pub fn Key.age(k: Key, uptime: u64) -> u64 { uptime.saturating_sub(k.start / TIC
 
 priv fn Tracked.measured(p: Tracked) -> Pss { p.pss ?? p.rough ?? Pss { ram: 0, swap: 0, rss: p.rss, doubt: p.rss } }
 
-priv fn Tracked.report(p: Tracked) -> Process {
+/// Its RAM and what it has released, estimated from the last PSS and the change in RSS since.
+priv fn Tracked.now(p: Tracked) -> (u64, u64) {
     let m = p.measured()
     // RSS can fall by more than the last PSS when the pages that went were shared.
-    let up = m.ram + p.rss
+    let mapped = (m.ram + p.rss).saturating_sub(m.rss)
+    // The kernel takes released pages before others, so a fall in RSS is theirs first.
+    let released = m.released.saturating_sub(m.rss.saturating_sub(p.rss))
+    (mapped.saturating_sub(released), released)
+}
+
+priv fn Tracked.report(p: Tracked) -> Process {
+    let m = p.measured()
+    let now = p.now()
     Process {
         key: p.key, ppid: p.ppid, threads: p.threads, cpu: p.cpu
         faults: if p.faults.change() is .Some(f) { .Some((f.to - f.from).to_f64() * SECOND.to_f64() / f.ns.to_f64()) } else { .None }
         name: p.name.clone(), command: p.command.clone(), unit: p.unit.clone(), exe: p.exe.clone(), app: p.app, own: p.own
-        ram: if up > m.rss { up - m.rss } else { 0 }
+        ram: now.0
+        released: now.1
         swap: m.swap
         // `swap` can have fallen since the pool was shared out.
         zswap: std.num.min(p.zswap, m.swap)
@@ -623,22 +643,27 @@ priv fn Tracked.report(p: Tracked) -> Process {
 }
 
 /// `swap_written` is everything ever written to the swap device. Until zswap fills up it stays 0.
-priv fn system(meminfo: [u8], gpu_attributed: u64, swap_written: u64) -> System {
+priv fn system(meminfo: [u8], gpu_attributed: u64, released: u64, swap_written: u64) -> System {
     let total = vismon.procfs.size(meminfo, b"MemTotal")
     let gpu_estimated = vismon.procfs.value(meminfo, b"GPUActive").is_empty()
     let swap_total = vismon.procfs.size(meminfo, b"SwapTotal")
     let swap_free = vismon.procfs.size(meminfo, b"SwapFree")
     let swap_compressed = vismon.procfs.size(meminfo, b"Zswapped")
     let in_ram = swap_compressed + vismon.procfs.size(meminfo, b"SwapCached")
+    let allocated = vismon.procfs.size(meminfo, b"AnonPages")
+    let given_up = std.num.min(released, allocated)
     let s = System {
         total
         available: vismon.procfs.size(meminfo, b"MemAvailable")
-        apps: vismon.procfs.size(meminfo, b"AnonPages") + vismon.procfs.size(meminfo, b"Shmem")
+        apps: allocated - given_up + vismon.procfs.size(meminfo, b"Shmem")
+        released: given_up
         gpu: if gpu_estimated { gpu_attributed } else { vismon.procfs.size(meminfo, b"GPUActive") + vismon.procfs.size(meminfo, b"GPUReclaim") }
         gpu_estimated
         kernel: vismon.procfs.size(meminfo, b"Slab") + vismon.procfs.size(meminfo, b"PageTables") + vismon.procfs.size(meminfo, b"KernelStack")
         zswap: vismon.procfs.size(meminfo, b"Zswap")
-        cache: vismon.procfs.size(meminfo, b"Active(file)") + vismon.procfs.size(meminfo, b"Inactive(file)")
+        // Not `Active(file)` and `Inactive(file)`: released pages move there, and stay a while after
+        // being taken back.
+        cache: (vismon.procfs.size(meminfo, b"Cached") + vismon.procfs.size(meminfo, b"Buffers")).saturating_sub(vismon.procfs.size(meminfo, b"Shmem"))
         free: vismon.procfs.size(meminfo, b"MemFree")
         other: 0
         swap_total
@@ -646,6 +671,6 @@ priv fn system(meminfo: [u8], gpu_attributed: u64, swap_written: u64) -> System 
         swap_compressed
         swap_on_disk: std.num.min((swap_total - swap_free).saturating_sub(in_ram), swap_written)
     }
-    let named = s.apps + s.gpu + s.kernel + s.zswap + s.cache + s.free
+    let named = s.apps + s.gpu + s.kernel + s.zswap + s.cache + s.released + s.free
     System { other: if total > named { total - named } else { 0 }, ..s }
 }
