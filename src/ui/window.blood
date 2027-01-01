@@ -604,7 +604,7 @@ priv fn memory(snap: vismon.collector.Snapshot, width: f32, st: Styles, mut v: u
         Segment { name: "Kernel", about: "The kernel's own data: slab caches, page tables and stacks.", size: m.kernel, color: i.kernel }
         Segment { name: "Zswap", about: "RAM used to hold ${vismon.format.size(m.swap_compressed)} of swapped memory, compressed.", size: m.zswap, color: i.swap }
         Segment { name: "Other", about: "RAM the kernel doesn't account for in any other group.", size: m.other, color: i.other }
-        Segment { name: "Cache", about: "Copies of files. Given up as soon as programs need the space.", size: m.cache, color: i.cache }
+        Segment { name: "Cache", about: "Recently used files, kept in RAM so reading them again is fast. The kernel can reclaim the space when it's needed elsewhere, so it counts as available.", size: m.cache, color: i.cache }
         Segment { name: "Released", about: "Memory an app no longer needs but that could be reused. The kernel can reclaim it when it's needed elsewhere. Called LazyFree memory.", size: m.released, color: i.released }
         Segment { name: "Free", about: "RAM nothing is using.", size: m.free, color: i.track }
     ]
